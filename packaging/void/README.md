@@ -12,12 +12,15 @@ The binary needs `data/assets.bin` for `init`, `completions`, `preset`, and
 ## Recommended: build with xbps-src
 
 1. Clone `void-packages` (if you don't already have it).
-2. Create a source tarball containing this repo (`Makefile`, `src/`, `data/`,
-   including `data/assets.bin`), named e.g. `starship-fast-1.0.0.tar.gz`.
-3. Copy `packaging/void/template` to
-   `void-packages/srcpkgs/starship-fast/template` and edit
-   maintainer/license/homepage/checksum (`xgensum -i template` after publishing
-   or place the tarball in `hostdir/sources` and use its checksum).
+2. Bump `version=` in `packaging/void/template`, commit/tag the release, then
+   create the source tarball:
+   ```sh
+   ./packaging/void/mk-release-tarball.sh   # -> starship-fast-<version>.tar.gz
+   ```
+   (equivalent to `git archive --format=tar.gz --prefix=starship-fast-<version>/ <ref>`).
+3. Upload `starship-fast-<version>.tar.gz` as a GitHub Release asset, copy
+   `packaging/void/template` to `void-packages/srcpkgs/starship-fast/template`,
+   and fill `checksum=` with `xgensum -i template` (sha256 of the tarball).
 4. Build and install:
    ```sh
    cd void-packages

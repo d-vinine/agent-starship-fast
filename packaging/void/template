@@ -8,9 +8,9 @@ build_style=gnu-makefile
 short_desc="Fast lightweight Starship-compatible shell prompt"
 maintainer="Your Name <you@example.com>"
 license="MIT"
-homepage="https://example.com/starship-fast"
-distfiles="${homepage}/archive/v${version}.tar.gz"
-checksum=""
+homepage="https://github.com/d-vinine/agent-starship-fast"
+distfiles="${homepage}/releases/download/v${version}/starship-fast-${version}.tar.gz"
+checksum="" # run `xgensum -i template` after uploading the GitHub release asset
 # Make this package a drop-in replacement instead of a separate command:
 # conflicts="starship>=0"
 # replaces="starship>=0"
