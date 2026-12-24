@@ -1,0 +1,1 @@
+printf "Shell name detection failed on phase two init.\nThis probably indicates a bug within starship: please open\nan issue at https://github.com/starship/starship/issues/new\n"

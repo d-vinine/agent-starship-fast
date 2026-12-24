@@ -1,0 +1,13 @@
+bracketed-segments
+catppuccin-powerline
+gruvbox-rainbow
+jetpack
+nerd-font-symbols
+no-empty-icons
+no-nerd-font
+no-runtime-versions
+pastel-powerline
+plain-text-symbols
+pure-preset
+tokyo-night
+

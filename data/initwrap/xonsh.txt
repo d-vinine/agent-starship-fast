@@ -1,0 +1,1 @@
+execx($(/usr/sbin/starship init xonsh --print-full-init))

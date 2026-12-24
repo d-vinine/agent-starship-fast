@@ -1,0 +1,1 @@
+Invoke-Expression (& '/usr/sbin/starship' init powershell --print-full-init | Out-String)

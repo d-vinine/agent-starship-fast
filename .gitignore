@@ -1,0 +1,30 @@
+# Build artifacts
+*.o
+bin/starship-fast
+bin/
+src/assets_data.o
+
+# Generated / regenerable asset cache
+data/compressed/
+data/starship-fast-bench-*
+data/starship-fast-tests-*
+
+# Runtime / test / benchmark scratch
+.cache/
+tmp/
+*.tmp
+*.log
+
+# Void packaging outputs
+localrepo/
+*.xbps
+*.xbps.*
+hostdir/
+masterdir/
+*.tar.gz
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
