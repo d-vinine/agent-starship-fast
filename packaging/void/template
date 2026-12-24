@@ -1,24 +1,21 @@
-# Void Linux xbps-src template (draft -- adjust maintainer/license/checksum/URLs for your setup)
-# Usage: copy this directory to void-packages/srcpkgs/starship-fast, create the source
-# tarball, run `xbps-src pkg starship-fast`, then install from hostdir/binpkgs.
+# Template file for 'starship-fast'
 pkgname=starship-fast
 version=1.0
 revision=1
-build_style=gnu-makefile
 short_desc="Fast lightweight Starship-compatible shell prompt"
 maintainer="Your Name <you@example.com>"
 license="MIT"
 homepage="https://github.com/d-vinine/agent-starship-fast"
 distfiles="${homepage}/releases/download/v${version}/starship-fast-${version}.tar.gz"
-checksum="" # run `xgensum -i template` after uploading the GitHub release asset
-# Make this package a drop-in replacement instead of a separate command:
-# conflicts="starship>=0"
-# replaces="starship>=0"
-# provides="starship-1.28.0_1"
+checksum="" # fill with: xgensum -i starship-fast
+
+do_build() {
+	unset CFLAGS LDFLAGS
+	make CC="$CC" ${makejobs}
+}
 
 do_install() {
 	vbin bin/starship-fast
 	vinstall data/assets.bin 0644 usr/share/starship-fast
-	# For a drop-in `starship` command, use this instead of `vbin bin/starship-fast`:
-	# vbin bin/starship-fast usr/bin/starship
+	vlicense LICENSE
 }
