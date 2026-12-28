@@ -18,14 +18,16 @@ const char *find_in_path(const char *name, char *out, usize cap) {
         const char *e = strchr(p, ':');
         usize plen = e ? (usize)(e - p) : strlen(p);
         char full[1024];
+        usize nl = strlen(name);
         if (plen == 0) {
-            if (strlen(name) + 1 > sizeof(full)) return NULL;
-            memcpy(full, name, strlen(name) + 1);
+            if (nl + 3 > sizeof(full)) { if (!e) break; p = e + 1; continue; }
+            full[0] = '.'; full[1] = '/';
+            memcpy(full + 2, name, nl + 1);
         } else {
-            if (plen + 1 + strlen(name) + 1 > sizeof(full)) return NULL;
+            if (plen + 1 + nl + 1 > sizeof(full)) { if (!e) break; p = e + 1; continue; }
             memcpy(full, p, plen);
             full[plen] = '/';
-            memcpy(full + plen + 1, name, strlen(name) + 1);
+            memcpy(full + plen + 1, name, nl + 1);
         }
         struct statx st;
         if (sys_statx(full, &st) == 0 && (st.mode & S_IFMT) == S_IFREG && (st.mode & 0111)) {
@@ -140,6 +142,23 @@ int spawn_capture_ex(char *const argv[], int timeout_ms, CmdResult *res, int mer
     res->out = buf; res->outlen = len;
     return 0;
 }
+int spawn_interactive(char *const argv[]) {
+    long pid = sc6(SYS_clone, 17 /*SIGCHLD*/, 0, 0, 0, 0, 0);
+    if (pid == 0) {
+        sc3(SYS_execve, (i64)argv[0], (i64)argv, (i64)g_envp);
+        sc1(SYS_exit_group, 127);
+        for (;;) {}
+    }
+    if (pid < 0) return -1;
+    int status = 0;
+    struct rusage ru;
+    for (;;) {
+        i64 r = sys_wait4(pid, &status, 0, &ru);
+        if (r == pid) break;
+        if (r < 0 && r != -EINTR) break;
+    }
+    return status;
+}
 int spawn_capture(char *const argv[], int timeout_ms, CmdResult *res) {
     return spawn_capture_ex(argv, timeout_ms, res, 0);
 }
@@ -184,23 +203,30 @@ static char g_cache_slash[1024];
 const char *cache_dir(void) {
     if (g_cache_dir_init) return g_cache_dir;
     g_cache_dir_init = 1;
+    g_cache_dir[0] = 0;
     const char *v = get_env("STARSHIP_FAST_CACHE");
+    int ok = -1;
     if (v && *v) {
         usize n = strlen(v); if (n >= sizeof(g_cache_dir)) n = sizeof(g_cache_dir) - 1;
         memcpy(g_cache_dir, v, n); g_cache_dir[n] = 0;
+        ok = 0;
     } else {
         const char *xdg = get_env("XDG_CACHE_HOME");
-        if (xdg && *xdg) {
-            path_join(g_cache_dir, sizeof(g_cache_dir), xdg, "starship-fast");
-        } else {
+        if (xdg && *xdg) ok = path_join(g_cache_dir, sizeof(g_cache_dir), xdg, "starship-fast");
+        else {
             const char *h = get_env("HOME");
-            if (h && *h) path_join(g_cache_dir, sizeof(g_cache_dir), h, ".cache/starship-fast");
+            if (h && *h) ok = path_join(g_cache_dir, sizeof(g_cache_dir), h, ".cache/starship-fast");
             else {
                 const char *t = get_env("TMPDIR");
                 if (!t || !*t) t = "/tmp";
-                path_join(g_cache_dir, sizeof(g_cache_dir), t, "starship-fast-cache");
+                ok = path_join(g_cache_dir, sizeof(g_cache_dir), t, "starship-fast-cache");
             }
         }
+    }
+    if (ok != 0 || !g_cache_dir[0]) {
+        const char *fb = "/tmp/starship-fast-cache";
+        usize n = strlen(fb); if (n >= sizeof(g_cache_dir)) n = sizeof(g_cache_dir) - 1;
+        memcpy(g_cache_dir, fb, n); g_cache_dir[n] = 0;
     }
     return g_cache_dir;
 }
@@ -225,7 +251,8 @@ int cache_build_path(const char *key, char *out, usize cap, int ensure_dir) {
     if (ensure_dir) { if (mkdir_p(dir) != 0) return -1; }
     u64 h = hash64(key);
     int n = 0;
-    for (const char *p = dir; *p && n < (int)cap - 20; p++) out[n++] = *p;
+    if (cap < 32) return -1;
+    for (const char *p = dir; *p && n < (int)cap - 26; p++) out[n++] = *p;
     out[n++] = '/';
     out[n++] = 'v'; out[n++] = '-';
     char hex[20]; int hn = 0; u64 x = h;
@@ -334,7 +361,10 @@ int command_version(const char *name, const char *cmd_fmt, char *ver_out, usize 
             const char *fp = find_in_path(vargv[0], vp, sizeof(vp));
             if (fp) { vargv[0] = resolved; }
         }
-        vres = spawn_capture_ex(vargv, 500, &res, 1);
+        i64 cto = cfg_int("", "command_timeout", 500);
+        if (cto < 1) cto = 1;
+        if (cto > 600000) cto = 600000;
+        vres = spawn_capture_ex(vargv, (int)cto, &res, 1);
     }
     if (vres == 0 && res.outlen > 0) {
         /* extract first version-like token: digits[.digits]+ */

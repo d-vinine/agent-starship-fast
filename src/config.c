@@ -12,6 +12,7 @@ static void record_section(const char *sec) {
     if (g_section_count < 256) g_sections[g_section_count++] = xstrdup(sec);
 }
 static int g_had_user_file = 0;
+static int g_parse_err = 0;
 char *g_starship_config_path = NULL;
 static char g_cfg_path_storage[1024];
 
@@ -162,7 +163,8 @@ static void set_entry(const char *section, const char *key, const char *val, int
     for (int i = g_user_count - 1; i >= 0; i--) {
         CfgEntry *e = g_user_entries[i];
         if (!strcmp(e->section, section) && !strcmp(e->key, key)) {
-            e->val = xstrdup(val); e->type = type; return;
+            g_parse_err = 1;
+            return;
         }
     }
     add_entry(section, key, val, type);
@@ -233,6 +235,8 @@ static char *parse_basic_string(Lex *l, SB *sb, int *ok) {
                 else if (e == 'r') sb_putc(sb, '\r');
                 else if (e == '\\') sb_putc(sb, '\\');
                 else if (e == '"') sb_putc(sb, '"');
+                else if (e == 'b') sb_putc(sb, '\b');
+                else if (e == 'f') sb_putc(sb, '\f');
                 else if (e == '\n') { while (l->pos < l->len && (l->s[l->pos]==' '||l->s[l->pos]=='\t'||l->s[l->pos]=='\n'||l->s[l->pos]=='\r')) l->pos++; }
                 else if (e == 'u' || e == 'U') {
                     int nd = e == 'u' ? 4 : 8; u32 cp = 0;
@@ -292,6 +296,7 @@ static char *parse_value_str(Lex *l, int *type, char *stack, usize stackcap) {
         SB sb; sb_init(&sb, stack, stackcap);
         int ok = 0;
         char *r = parse_basic_string(l, &sb, &ok);
+        if (!ok) g_parse_err = 1;
         *type = 0;
         return xstrndup(r, sb.len);
     }
@@ -305,20 +310,23 @@ static char *parse_value_str(Lex *l, int *type, char *stack, usize stackcap) {
     if (c == '[') {
         l->pos++;
         SB sb; sb_init(&sb, stack, stackcap);
+        char itemstack[1024];
         int first = 1;
+        int closed = 0;
         while (l->pos < l->len) {
             skip_ws_nl(l);
             if (l->pos >= l->len) break;
-            if (l->s[l->pos] == ']') { l->pos++; break; }
+            if (l->s[l->pos] == ']') { l->pos++; closed = 1; break; }
             if (l->s[l->pos] == ',') { l->pos++; continue; }
             int itype = 0;
-            char *item = parse_value_str(l, &itype, stack, stackcap);
+            char *item = parse_value_str(l, &itype, itemstack, sizeof(itemstack));
             if (!first) sb_putc(&sb, '\n');
             first = 0;
             sb_puts(&sb, item);
             skip_ws_nl(l);
             if (l->pos < l->len && l->s[l->pos] == ',') l->pos++;
         }
+        if (!closed) g_parse_err = 1;
         *type = 3;
         return xstrndup(sb.buf, sb.len);
     }
@@ -360,8 +368,22 @@ static void parse_key_path(Lex *l, SB *out) {
         char c = l->s[l->pos];
         if (c == '"' || c == '\'') {
             char q = c; l->pos++;
-            while (l->pos < l->len && l->s[l->pos] != q) sb_putc(out, l->s[l->pos++]);
+            sb_putc(out, '\x01');
+            while (l->pos < l->len && l->s[l->pos] != q) {
+                char ch = l->s[l->pos++];
+                if (ch == '\\' && l->pos < l->len) {
+                    char e = l->s[l->pos++];
+                    if (e == 'n') ch = '\n';
+                    else if (e == 't') ch = '\t';
+                    else if (e == 'r') ch = '\r';
+                    else if (e == '\\') ch = '\\';
+                    else if (e == '"') ch = '"';
+                    else ch = e;
+                }
+                sb_putc(out, ch);
+            }
             if (l->pos < l->len) l->pos++;
+            sb_putc(out, '\x02');
         } else if (c == ' ' || c == '\t' || c == '=' || c == ']' || c == '\n' || c == '\r') {
             break;
         } else {
@@ -389,11 +411,13 @@ static void toml_parse(const char *text, usize len) {
             skip_ws(&l);
             if (l.pos < l.len && l.s[l.pos] == ']') l.pos++;
             if (is_array && l.pos < l.len && l.s[l.pos] == ']') l.pos++;
-            /* normalize spaces around dots */
-            char base[512]; int bi = 0;
+            /* normalize spaces around dots, preserving quoted keys */
+            char base[512]; int bi = 0; int inquote = 0;
             for (usize i = 0; i < kb.len && bi < 500; i++) {
                 char ch = kb.buf[i];
-                if (ch == ' ' || ch == '\t') continue;
+                if (ch == '\x01') { inquote = 1; continue; }
+                if (ch == '\x02') { inquote = 0; continue; }
+                if (!inquote && (ch == ' ' || ch == '\t')) continue;
                 base[bi++] = ch;
             }
             base[bi] = 0;
@@ -430,19 +454,21 @@ static void toml_parse(const char *text, usize len) {
         SB kb; sb_init(&kb, kstack, sizeof(kstack));
         parse_key_path(&l, &kb);
         skip_ws(&l);
-        if (l.pos >= l.len || l.s[l.pos] != '=') { skip_line(&l); continue; }
+        if (l.pos >= l.len || l.s[l.pos] != '=') { g_parse_err = 1; skip_line(&l); continue; }
         l.pos++;
         int vtype = 0;
         SB vb; sb_init(&vb, stack, sizeof(stack));
         char *val = parse_value_str(&l, &vtype, vb.buf, vb.cap);
         /* key path may be dotted: split into section extension + final key */
-        char kbuf[512]; int ki = 0;
+        char kbuf[512]; int ki = 0; int kq = 0;
         char *last_dot = NULL;
         for (usize i = 0; i < kb.len && ki < 500; i++) {
             char ch = kb.buf[i];
-            if (ch == ' ' || ch == '\t') continue;
+            if (ch == '\x01') { kq = 1; continue; }
+            if (ch == '\x02') { kq = 0; continue; }
+            if (!kq && (ch == ' ' || ch == '\t')) continue;
             kbuf[ki] = ch;
-            if (ch == '.') last_dot = kbuf + ki;
+            if (!kq && ch == '.') last_dot = kbuf + ki;
             ki++;
         }
         kbuf[ki] = 0;
@@ -472,8 +498,11 @@ const char *cfg_user_path(void) {
     } else {
         const char *xdg = get_env("XDG_CONFIG_HOME");
         char tmp[1024];
-        if (xdg && *xdg) path_join(tmp, sizeof(tmp), xdg, "starship.toml");
-        else path_join(tmp, sizeof(tmp), home_dir(), ".config/starship.toml");
+        tmp[0] = 0;
+        int pr;
+        if (xdg && *xdg) pr = path_join(tmp, sizeof(tmp), xdg, "starship.toml");
+        else pr = path_join(tmp, sizeof(tmp), home_dir(), ".config/starship.toml");
+        if (pr != 0) tmp[0] = 0;
         usize n = strlen(tmp); if (n >= sizeof(g_cfg_path_storage)) n = sizeof(g_cfg_path_storage) - 1;
         memcpy(g_cfg_path_storage, tmp, n); g_cfg_path_storage[n] = 0;
     }
@@ -488,7 +517,12 @@ void config_load(const char *path) {
     char *text = read_file_cstr(path, 512 * 1024, &len);
     if (!text) return;
     g_had_user_file = 1;
+    g_parse_err = 0;
     toml_parse(text, len);
+    if (g_parse_err) {
+        g_user_count = 0;
+        g_section_count = 0;
+    }
 }
 int config_loaded_user(void) { return g_had_user_file; }
 int cfg_user_count(void) { return g_user_count; }

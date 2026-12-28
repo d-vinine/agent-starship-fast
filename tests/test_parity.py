@@ -246,6 +246,99 @@ ro = os.path.join(WORK, 'rocache'); os.makedirs(ro); os.chmod(ro, 0o500)
 check('readonly cache', [], empty, extraenv={'XDG_CACHE_HOME': ro})
 os.chmod(ro, 0o700)
 
+
+# ---------- R12 git status regression coverage ----------
+g3 = mkrepo('gitreg')
+open(os.path.join(g3, 'a'), 'w').write('a\n')
+open(os.path.join(g3, 'b'), 'w').write('b\n')
+os.makedirs(os.path.join(g3, 'build'))
+open(os.path.join(g3, 'build', 'out.o'), 'w').write('x\n')
+open(os.path.join(g3, '.gitignore'), 'w').write('build/\n/top.txt\n*.log\n')
+open(os.path.join(g3, 'top.txt'), 'w').write('t\n')
+open(os.path.join(g3, 'x.log'), 'w').write('l\n')
+sh('git add .gitignore a b', g3)
+sh('git commit -qm init', g3)
+check('git ignore dir slash + anchored', [], g3)
+os.chmod(os.path.join(g3, 'a'), 0o755)
+check('git chmod modified', [], g3)
+os.chmod(os.path.join(g3, 'a'), 0o644)
+check('git chmod restore', [], g3)
+open(os.path.join(g3, 'a'), 'w').write('changed\n')
+sh('git stash -q', g3)
+check('git stashed', [], g3)
+sh('git stash drop -q', g3)
+sh('git mv b c', g3)
+open(os.path.join(g3, 'z'), 'w').write('z\n')
+sh('git add z', g3)
+check('git rename + staged', [], g3)
+os.makedirs(os.path.join(g3, 'sub'))
+open(os.path.join(g3, 'sub', '.gitignore'), 'w').write('only.txt\n')
+open(os.path.join(g3, 'sub', 'only.txt'), 'w').write('o\n')
+open(os.path.join(g3, '.git', 'info', 'exclude'), 'w').write('exc.txt\n')
+open(os.path.join(g3, 'exc.txt'), 'w').write('e\n')
+check('git nested ignore + exclude', [], g3)
+sh('git reset -q --hard', g3)
+open(os.path.join(g3, 'n'), 'w').write('new\n')
+sh('git add -N n', g3)
+check('git intent-to-add', [], g3)
+sh('git add -A', g3)
+sh('git commit -qm more', g3)
+check('git clean after ita', [], g3)
+
+# ---------- R13 config/module regression coverage ----------
+arrdir = os.path.join(WORK, 'arrdir'); os.makedirs(arrdir)
+open(os.path.join(arrdir, 'x'), 'w').write('')
+check('custom multi-detect array', [], arrdir,
+      'add_newline=false\nformat="$custom"\n[custom.a]\n'
+      'command="echo HIT"\nwhen=true\nshell=["sh"]\ndetect_files=["x","y"]\n')
+qdir = os.path.join(WORK, 'my.project'); os.makedirs(qdir)
+check('directory quoted substitution key', [], qdir,
+      'add_newline=false\nformat="$directory"\n[directory]\ntruncation_length=10\n'
+      '[directory.substitutions]\n"my.project"="MP"\n')
+check('fill zero cells at width', ['--terminal-width', '3'], qdir,
+      'add_newline=false\nformat="A${fill}BC"\n[fill]\nsymbol="."\n')
+check('conda base hidden', [], qdir, 'add_newline=false\nformat="$conda"\n',
+      extraenv={'CONDA_DEFAULT_ENV': 'base'})
+check('conda env basename', [], qdir, 'add_newline=false\nformat="$conda"\n',
+      extraenv={'CONDA_DEFAULT_ENV': '/a/b/env'})
+check('spack truncation', [], qdir, 'add_newline=false\nformat="$spack"\n',
+      extraenv={'SPACK_ENV': '/a/b/env'})
+check('nix name only hidden', [], qdir, 'add_newline=false\nformat="$nix_shell"\n',
+      extraenv={'name': 'foo'})
+check('cmd_duration hours', ['--cmd-duration', '3661000'], qdir,
+      'add_newline=false\nformat="$cmd_duration"\n[cmd_duration]\nmin_time=0\n')
+check('cmd_duration ms', ['--cmd-duration', '1500'], qdir,
+      'add_newline=false\nformat="$cmd_duration"\n[cmd_duration]\nmin_time=0\nshow_milliseconds=true\n')
+check('shlvl repeat', ['--shlvl', '4'], qdir,
+      'add_newline=false\nformat="$shlvl"\n[shlvl]\ndisabled=false\nrepeat=true\nrepeat_offset=2\n')
+check('status pipestatus', ['--status', '2', '--pipestatus', '1 2'], qdir,
+      'add_newline=false\nformat="$status"\n[status]\ndisabled=false\npipestatus=true\n')
+check('status signal name', ['--status', '139'], qdir,
+      'add_newline=false\nformat="$status"\n[status]\ndisabled=false\nformat="$status $common_meaning $signal_name $maybe_int"\n')
+pixdir = os.path.join(WORK, 'pixidir'); os.makedirs(pixdir)
+open(os.path.join(pixdir, 'pixi.toml'), 'w').write('')
+check('pixi detected', [], pixdir, 'add_newline=false\nformat="$pixi"\n')
+tfd = os.path.join(WORK, 'tfdir'); os.makedirs(tfd)
+open(os.path.join(tfd, 'main.tf'), 'w').write('')
+check('terraform workspace default', [], tfd, 'add_newline=false\nformat="$terraform"\n',
+      extraenv={'TF_WORKSPACE': 'dev'})
+hsd = os.path.join(WORK, 'hsdir'); os.makedirs(hsd)
+open(os.path.join(hsd, 'stack.yaml'), 'w').write('resolver: lts-21.0\n')
+check('haskell stack snapshot', [], hsd, 'add_newline=false\nformat="$haskell"\n')
+# print-config with user array must produce valid TOML
+pc2 = os.path.join(WORK, 'pcarr.toml')
+open(pc2, 'w').write('[buf]\ndetect_files = ["x.yaml"]\n[time]\ntime_format = "%T"\n')
+r = subprocess.run([FAST, 'print-config'], cwd=WORK, env=dict(BASEENV, STARSHIP_CONFIG=pc2), capture_output=True)
+try:
+    import tomllib as _tl
+    d = _tl.loads(r.stdout.decode())
+    if d['buf']['detect_files'] == ['x.yaml'] and d['time']['time_format'] == '%T':
+        print('ok print-config valid arrays')
+    else:
+        fail('print-config valid arrays', b'x.yaml', r.stdout[:200])
+except Exception as e:
+    fail('print-config valid arrays', b'valid toml', r.stdout[:200], str(e))
+
 if failures:
     print(f'FAILED {len(failures)} checks: {failures}')
     sys.exit(1)

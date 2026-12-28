@@ -129,24 +129,6 @@ out.append(','.join(esc(n) for n in allnames))
 out.append('};')
 # build allowlist of key names referenced in source string literals
 import re as _re
-used = set(['format','right_format','continuation_prompt','scan_timeout','command_timeout','add_newline','follow_symlinks'])
-for fn in os.listdir(os.path.join(ROOT,'src')):
-    if fn.endswith('.c'):
-        txt = open(os.path.join(ROOT,'src',fn), encoding='utf-8', errors='ignore').read()
-        for m in _re.findall(r'"([A-Za-z0-9_./:-]+)"', txt):
-            used.add(m)
-HOTSET = set(['format','style','symbol','version_format','command','when','detect_files','detect_extensions','detect_folders','detect_env_vars','disabled'])
-filtered = []
-for k, v in kv:
-    last = k.rsplit('.',1)[-1]
-    if k in ('format','right_format','continuation_prompt','scan_timeout','command_timeout','add_newline','follow_symlinks'):
-        filtered.append((k,v)); continue
-    if last in HOTSET: continue
-    if k.startswith('os.symbols.') or k.startswith('battery.display.'):
-        filtered.append((k,v)); continue
-    if last in used or k in used or last.replace('_','-') in used:
-        filtered.append((k,v))
-kv = filtered
 out.append('typedef struct { const char *key, *val; } DefKV;')
 out.append('static const DefKV DEF_KV[] = {')
 for k, v in kv:

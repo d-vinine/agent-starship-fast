@@ -19,6 +19,8 @@ i64 g_pipestatus[16];
 int g_pipestatus_n = 0;
 int g_have_pipestatus = 0;
 int g_arg_path_set = 0;
+int g_status_invalid = 0;
+int g_dur_invalid = 0;
 const char *g_module_only = NULL;
 char *g_cmd_out_buf = NULL;
 usize g_cmd_out_len = 0;
@@ -89,7 +91,7 @@ const char *asset_get(const char *name, usize *len) {
     if (len) *len = 0;
     return NULL;
 }
-void print_version(void) { sys_write(1, "starship 1.28.0\n", 17); }
+void print_version(void) { const char *v = "starship 1.28.1\n"; sys_write(1, v, strlen(v)); }
 static void print_help_to(int fd) {
     const char *h =
         "The cross-shell prompt for astronauts.\n\n"
@@ -129,6 +131,7 @@ typedef struct {
     int width;
     const char *keymap;
     const char *pipestatus;
+    int status_invalid, dur_invalid;
 } PromptOpts;
 
 static void opts_init(PromptOpts *o) {
@@ -144,9 +147,15 @@ static const char *opt_value(int argc, char **argv, int *i, const char *arg, con
     }
     return NULL;
 }
+static int opts_error(const char *arg) {
+    char buf[512]; SB sb; sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "error: unexpected argument '"); sb_puts(&sb, arg); sb_puts(&sb, "' found\n");
+    sb_flush_fd(&sb, 2);
+    return -1;
+}
 static int parse_prompt_opts(int argc, char **argv, int start, PromptOpts *o, int *out_idx) {
-    int i = start;
-    for (; i < argc; i++) {
+    if (out_idx) *out_idx = -1;
+    for (int i = start; i < argc; i++) {
         const char *a = argv[i];
         if (!strcmp(a, "--right")) { o->right = 1; continue; }
         if (!strcmp(a, "--continuation")) { o->continuation = 1; continue; }
@@ -154,20 +163,26 @@ static int parse_prompt_opts(int argc, char **argv, int start, PromptOpts *o, in
         if ((v = opt_value(argc, argv, &i, a, "--profile"))) { o->profile = v; continue; }
         if ((v = opt_value(argc, argv, &i, a, "--path")) || (v = opt_value(argc, argv, &i, a, "-p"))) { o->path = v; continue; }
         if ((v = opt_value(argc, argv, &i, a, "--logical-path")) || (v = opt_value(argc, argv, &i, a, "-P"))) { o->logical_path = v; continue; }
-        if ((v = opt_value(argc, argv, &i, a, "--status")) || (v = opt_value(argc, argv, &i, a, "-s"))) { parse_int(v, &o->status); continue; }
-        if ((v = opt_value(argc, argv, &i, a, "--cmd-duration")) || (v = opt_value(argc, argv, &i, a, "-d"))) { parse_int(v, &o->cmd_duration); continue; }
-        if ((v = opt_value(argc, argv, &i, a, "--terminal-width")) || (v = opt_value(argc, argv, &i, a, "-w"))) { i64 w; if (parse_int(v, &w) && w > 0) o->width = (int)w; continue; }
+        if ((v = opt_value(argc, argv, &i, a, "--status")) || (v = opt_value(argc, argv, &i, a, "-s"))) { if (!parse_int(v, &o->status)) { o->status = 0; o->status_invalid = 1; } continue; }
+        if ((v = opt_value(argc, argv, &i, a, "--cmd-duration")) || (v = opt_value(argc, argv, &i, a, "-d"))) { if (!parse_int(v, &o->cmd_duration)) { o->cmd_duration = 0; o->dur_invalid = 1; } continue; }
+        if ((v = opt_value(argc, argv, &i, a, "--terminal-width")) || (v = opt_value(argc, argv, &i, a, "-w"))) {
+            i64 w;
+            if (!parse_int(v, &w) || w < 0 || w > 1000000) return opts_error(v);
+            o->width = (int)w;
+            continue;
+        }
         if ((v = opt_value(argc, argv, &i, a, "--keymap")) || (v = opt_value(argc, argv, &i, a, "-k"))) { o->keymap = v; continue; }
-        if ((v = opt_value(argc, argv, &i, a, "--jobs")) || (v = opt_value(argc, argv, &i, a, "-j"))) { i64 j; if (parse_int(v, &j)) o->jobs = (int)j; continue; }
-        if ((v = opt_value(argc, argv, &i, a, "--shlvl"))) { i64 s; if (parse_int(v, &s)) { o->shlvl = (int)s; o->has_shlvl = 1; } continue; }
+        if ((v = opt_value(argc, argv, &i, a, "--jobs")) || (v = opt_value(argc, argv, &i, a, "-j"))) { i64 j; if (!parse_int(v, &j)) return opts_error(v); o->jobs = (int)j; continue; }
+        if ((v = opt_value(argc, argv, &i, a, "--shlvl"))) { i64 sv; if (!parse_int(v, &sv)) return opts_error(v); o->shlvl = (int)sv; o->has_shlvl = 1; continue; }
         if ((v = opt_value(argc, argv, &i, a, "--pipestatus"))) { o->pipestatus = v; continue; }
         if (!strcmp(a, "-h") || !strcmp(a, "--help")) { print_help(); return -2; }
-        /* positional or unknown: stop for module command */
-        if (a[0] != '-') { if (out_idx) *out_idx = i; return 0; }
-        if (out_idx) *out_idx = i;
-        return 0;
+        if (!strcmp(a, "-l") || !strcmp(a, "--list")) continue;
+        if (a[0] != '-') {
+            if (out_idx && *out_idx < 0) *out_idx = i;
+            continue;
+        }
+        return opts_error(a);
     }
-    if (out_idx) *out_idx = i;
     return 0;
 }
 static char g_pwd_buf[1024];
@@ -209,6 +224,8 @@ static void setup_context(const PromptOpts *o) {
     if (o) {
         g_status = o->status;
         g_cmd_duration = o->cmd_duration;
+        g_status_invalid = o->status_invalid;
+        g_dur_invalid = o->dur_invalid;
         g_jobs = o->jobs;
         if (o->has_shlvl) g_shlvl = o->shlvl;
         else {
@@ -275,7 +292,7 @@ static void render_fmt_with_fill(SB *out, const char *fmt) {
         usize w = visible_width(meas.buf + s0);
         meas.buf[e0] = saved;
         cells = g_terminal_width - (int)w;
-        if (cells < 1) cells = 1;
+        if (cells < 0) cells = 0;
     }
     g_fill_count = cells;
     g_fill_mode = 1;
@@ -284,8 +301,10 @@ static void render_fmt_with_fill(SB *out, const char *fmt) {
 }
 int cmd_prompt(int argc, char **argv) {
     PromptOpts o; opts_init(&o);
-    int idx = 0;
-    parse_prompt_opts(argc, argv, 2, &o, &idx);
+    int idx = -1;
+    int _rc = parse_prompt_opts(argc, argv, 2, &o, &idx);
+    if (_rc == -2) return 0;
+    if (_rc < 0) return 2;
     setup_context(&o);
     config_load(NULL);
     g_wrap_ansi = 1;
@@ -329,9 +348,10 @@ int cmd_prompt(int argc, char **argv) {
 
 int cmd_module(int argc, char **argv) {
     PromptOpts o; opts_init(&o);
-    int idx = 0;
+    int idx = -1;
     int rc = parse_prompt_opts(argc, argv, 2, &o, &idx);
     if (rc == -2) return 0;
+    if (rc < 0) return 2;
     setup_context(&o);
     config_load(NULL);
     g_wrap_ansi = 1;
@@ -344,7 +364,7 @@ int cmd_module(int argc, char **argv) {
             return 0;
         }
     }
-    if (idx >= argc) {
+    if (idx < 0 || idx >= argc) {
         const char *err = "error: the following required arguments were not provided:\n  <NAME>\n";
         sys_write(2, err, strlen(err));
         return 2;
@@ -364,8 +384,22 @@ int cmd_module(int argc, char **argv) {
     return 0;
 }
 
+static int timing_duration_str(const ModuleTiming *t, char *out, usize cap) {
+    if (t->elapsed_ms >= 1) {
+        char b[24]; int n = 0; i64 v = t->elapsed_ms;
+        while (v) { b[n++] = (char)('0' + (int)(v % 10)); v /= 10; }
+        int o = 0;
+        while (n && o < (int)cap - 1) out[o++] = b[--n];
+        if (o + 3 <= (int)cap) { out[o++] = 'm'; out[o++] = 's'; }
+        out[o] = 0;
+        return o;
+    }
+    const char *lt = "<1ms";
+    usize l = strlen(lt); if (l >= cap) l = cap - 1;
+    memcpy(out, lt, l); out[l] = 0;
+    return (int)l;
+}
 static void timings_print(void) {
-    /* sort g_timings descending by elapsed_ms, keep insertion order for ties */
     for (int i = 0; i < g_timing_count; i++) {
         for (int j = i + 1; j < g_timing_count; j++) {
             if (g_timings[j].elapsed_ms > g_timings[i].elapsed_ms) {
@@ -373,28 +407,33 @@ static void timings_print(void) {
             }
         }
     }
+    char durs[128][24];
+    int dlen[128];
+    int max_name = 0, max_dur = 0;
+    for (int i = 0; i < g_timing_count; i++) {
+        int nl = (int)strlen(g_timings[i].name ? g_timings[i].name : "");
+        if (nl > max_name) max_name = nl;
+        if (i < 128) dlen[i] = timing_duration_str(&g_timings[i], durs[i], sizeof(durs[i]));
+        if (i < 128 && dlen[i] > max_dur) max_dur = dlen[i];
+    }
     char buf[256];
     SB sb; sb_init(&sb, buf, sizeof(buf));
     sb_puts(&sb, "\n Here are the timings of modules in your prompt (>=1ms or output):\n");
     for (int i = 0; i < g_timing_count; i++) {
         ModuleTiming *t = &g_timings[i];
+        const char *nm = t->name ? t->name : "";
+        int nl = (int)strlen(nm);
         sb_puts(&sb, " ");
-        sb_puts(&sb, t->name);
-        int pad = 11 - (int)strlen(t->name);
-        if (pad < 1) pad = 1;
-        while (pad-- > 0) sb_putc(&sb, ' ');
-        sb_puts(&sb, " -  ");
-        if (t->elapsed_ms >= 1) { sb_putc(&sb, ' '); sb_int(&sb, t->elapsed_ms); sb_puts(&sb, "ms"); }
-        else sb_puts(&sb, "<1ms");
+        sb_puts(&sb, nm);
+        for (int k = 0; k < max_name - nl; k++) sb_putc(&sb, ' ');
+        sb_puts(&sb, "  -  ");
+        for (int k = 0; k < max_dur - dlen[i]; k++) sb_putc(&sb, ' ');
+        sb_puts(&sb, durs[i]);
         sb_puts(&sb, "  -   \"");
         const char *o = t->output ? t->output : "";
         for (usize k = 0; k < t->outlen; k++) {
             char ch = o[k];
             if (ch == '\n') sb_puts(&sb, "\\n");
-            else if (ch == '\r') sb_puts(&sb, "\\r");
-            else if (ch == '\t') sb_puts(&sb, "\\t");
-            else if (ch == '\\') sb_puts(&sb, "\\\\");
-            else if (ch == '"') sb_puts(&sb, "\\\"");
             else sb_putc(&sb, ch);
         }
         sb_puts(&sb, "\"\n");
@@ -403,8 +442,10 @@ static void timings_print(void) {
 }
 int cmd_timings(int argc, char **argv) {
     PromptOpts o; opts_init(&o);
-    int idx = 0;
-    parse_prompt_opts(argc, argv, 2, &o, &idx);
+    int idx = -1;
+    int _rc = parse_prompt_opts(argc, argv, 2, &o, &idx);
+    if (_rc == -2) return 0;
+    if (_rc < 0) return 2;
     setup_context(&o);
     config_load(NULL);
     g_wrap_ansi = 1;
@@ -456,8 +497,10 @@ static const char *module_desc(const char *n) {
 }
 int cmd_explain(int argc, char **argv) {
     PromptOpts o; opts_init(&o);
-    int idx = 0;
-    parse_prompt_opts(argc, argv, 2, &o, &idx);
+    int idx = -1;
+    int _rc = parse_prompt_opts(argc, argv, 2, &o, &idx);
+    if (_rc == -2) return 0;
+    if (_rc < 0) return 2;
     setup_context(&o);
     config_load(NULL);
     g_wrap_ansi = 1;
@@ -499,107 +542,314 @@ int cmd_explain(int argc, char **argv) {
 }
 
 /* patch default config text with user overrides for print-config */
-static void print_default_config_patched(void) {
+static void toml_escape_into(SB *out, const char *q) {
+    for (; q && *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c == '"' || c == '\\') { sb_putc(out, '\\'); sb_putc(out, (char)c); }
+        else if (c == '\n') sb_puts(out, "\\n");
+        else if (c == '\t') sb_puts(out, "\\t");
+        else if (c == '\r') sb_puts(out, "\\r");
+        else if (c < 0x20) {
+            const char *hd = "0123456789abcdef";
+            char h[6] = { '\\', 'u', '0', '0', hd[(c >> 4) & 15], hd[c & 15] };
+            sb_putn(out, h, 6);
+        } else sb_putc(out, (char)c);
+    }
+}
+static void emit_cfg_val(SB *out, CfgEntry *e) {
+    if (e->type == 1 || e->type == 2) sb_puts(out, e->val ? e->val : "");
+    else if (e->type == 4) sb_puts(out, e->val ? e->val : "");
+    else if (e->type == 3) {
+        sb_putc(out, '[');
+        const char *p = e->val ? e->val : "";
+        int first = 1;
+        while (*p) {
+            const char *nl = strchr(p, '\n');
+            usize ll = nl ? (usize)(nl - p) : strlen(p);
+            if (ll > 0) {
+                if (!first) sb_puts(out, ", ");
+                first = 0;
+                char tmp[1024];
+                usize sl = ll < sizeof(tmp) - 1 ? ll : sizeof(tmp) - 1;
+                memcpy(tmp, p, sl); tmp[sl] = 0;
+                sb_putc(out, '"');
+                toml_escape_into(out, tmp);
+                sb_putc(out, '"');
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        sb_putc(out, ']');
+    } else {
+        sb_putc(out, '"');
+        toml_escape_into(out, e->val ? e->val : "");
+        sb_putc(out, '"');
+    }
+}
+static void emit_missing_for_section(SB *out, const char *section, unsigned char *used) {
+    for (int i = 0; i < cfg_user_count(); i++) {
+        if (used && used[i]) continue;
+        CfgEntry *e = cfg_user_entry(i);
+        if (strcmp(e->section, section)) continue;
+        sb_puts(out, e->key); sb_puts(out, " = ");
+        emit_cfg_val(out, e);
+        sb_putc(out, '\n');
+        if (used) used[i] = 1;
+    }
+}
+static void build_default_config_patched(SB *outp) {
     usize dlen = 0;
     const char *def = asset_get("default-config", &dlen);
     if (!def) return;
     if (!config_loaded_user() || cfg_user_count() == 0) {
-        sys_write(1, def, dlen);
+        sb_putn(outp, def, dlen);
         return;
     }
-    /* For each line in default config, if section+key matches user override, replace value */
-    char stackbuf[4096];
-    SB out; sb_init(&out, stackbuf, sizeof(stackbuf));
+    int unc = cfg_user_count();
+    unsigned char *used = NULL;
+    if (unc > 0) {
+        used = (unsigned char*)arena_alloc((usize)unc);
+        if (used) zero_mem(used, (usize)unc);
+    }
+    SB *out = outp;
     char section[256] = "";
+    int skip_balance = 0;
     const char *p = def, *end = def + dlen;
     while (p < end) {
         const char *nl = p;
         while (nl < end && *nl != '\n') nl++;
         usize ll = (usize)(nl - p);
-        if (ll > 0 && p[0] == '[' && p[1] != '[') {
-            usize k = 1; usize so = 0;
+        if (skip_balance > 0) {
+            for (usize k = 0; k < ll; k++) {
+                if (p[k] == '[') skip_balance++;
+                else if (p[k] == ']') skip_balance--;
+            }
+            p = (nl < end) ? nl + 1 : end;
+            continue;
+        }
+        if (ll > 0 && p[0] == '[' && !(ll > 1 && p[1] == '[')) {
+            emit_missing_for_section(out, section, used);
+            usize k = 1, so = 0;
             while (k < ll && p[k] != ']' && so < sizeof(section) - 1) section[so++] = p[k++];
             section[so] = 0;
+            sb_putn(out, p, ll); sb_putc(out, '\n');
+            p = (nl < end) ? nl + 1 : end;
+            continue;
         }
         int replaced = 0;
         if (ll > 0 && p[0] != '[') {
-            /* parse key = value */
             usize ki = 0;
-            while (ki < ll && p[ki] == ' ') ki++;
+            while (ki < ll && (p[ki] == ' ' || p[ki] == '\t')) ki++;
             usize ks = ki;
-            while (ki < ll && p[ki] != '=' && p[ki] != ' ') ki++;
+            while (ki < ll && p[ki] != '=' && p[ki] != ' ' && p[ki] != '\t') ki++;
             usize ke = ki;
             if (ke > ks) {
                 char key[128]; usize kl = ke - ks; if (kl >= sizeof(key)) kl = sizeof(key) - 1;
                 memcpy(key, p + ks, kl); key[kl] = 0;
                 for (int i = cfg_user_count() - 1; i >= 0; i--) {
+                    if (used && used[i]) continue;
                     CfgEntry *e = cfg_user_entry(i);
                     if (!strcmp(e->section, section) && !strcmp(e->key, key)) {
-                        /* write key = value (quote string unless bool/int) */
-                        sb_puts(&out, key);
-                        sb_puts(&out, " = ");
-                        int t = e->type;
-                        if (t == 1 || t == 2) sb_puts(&out, e->val);
-                        else {
-                            sb_putc(&out, '"');
-                            for (const char *q = e->val; *q; q++) {
-                                if (*q == '"' || *q == '\\') sb_putc(&out, '\\');
-                                if (*q == '\n') { sb_puts(&out, "\\n"); continue; }
-                                sb_putc(&out, *q);
+                        sb_puts(out, key); sb_puts(out, " = ");
+                        emit_cfg_val(out, e);
+                        sb_putc(out, '\n');
+                        if (used) used[i] = 1;
+                        const char *eq = NULL;
+                        for (usize z = 0; z < ll; z++) if (p[z] == '=') { eq = p + z; break; }
+                        if (eq) {
+                            int bal = 0;
+                            for (const char *q = eq + 1; q < p + ll; q++) {
+                                if (*q == '[') bal++;
+                                else if (*q == ']') bal--;
                             }
-                            sb_putc(&out, '"');
+                            if (bal > 0) skip_balance = bal;
                         }
-                        sb_putc(&out, '\n');
-                        replaced = 1; break;
+                        replaced = 1;
+                        break;
                     }
                 }
             }
         }
-        if (!replaced) sb_putn(&out, p, ll), sb_putc(&out, '\n');
+        if (!replaced) { sb_putn(out, p, ll); sb_putc(out, '\n'); }
         p = (nl < end) ? nl + 1 : end;
     }
-    /* append custom/env_var/palettes/profiles sections not in default config */
-    for (int i = 0; i < cfg_user_count(); i++) {
+    emit_missing_for_section(out, section, used);
+    for (int i = 0; i < unc; i++) {
+        if (used && used[i]) continue;
         CfgEntry *e = cfg_user_entry(i);
-        if (cstr_has_prefix(e->section, "custom.") || cstr_has_prefix(e->section, "env_var.") ||
-            cstr_has_prefix(e->section, "palettes.") || cstr_has_prefix(e->section, "profiles.")) {
-            /* append as minimal table per section once */
-            int seen = 0;
-            for (int j = 0; j < i; j++) if (!strcmp(cfg_user_entry(j)->section, e->section)) { seen = 1; break; }
-            if (seen) continue;
-            sb_puts(&out, "\n["); sb_puts(&out, e->section); sb_puts(&out, "]\n");
-            for (int j = i; j < cfg_user_count(); j++) {
-                CfgEntry *e2 = cfg_user_entry(j);
-                if (strcmp(e2->section, e->section)) continue;
-                sb_puts(&out, e2->key); sb_puts(&out, " = ");
-                int t = e2->type;
-                if (t == 1 || t == 2) sb_puts(&out, e2->val);
-                else {
-                    sb_putc(&out, '"');
-                    for (const char *q = e2->val; *q; q++) { if (*q == '"' || *q == '\\') sb_putc(&out, '\\'); sb_putc(&out, *q); }
-                    sb_putc(&out, '"');
-                }
-                sb_putc(&out, '\n');
+        if (!e->section[0]) {
+            sb_puts(out, e->key); sb_puts(out, " = ");
+            emit_cfg_val(out, e);
+            sb_putc(out, '\n');
+            if (used) used[i] = 1;
+        }
+    }
+    for (int i = 0; i < unc; i++) {
+        if (used && used[i]) continue;
+        CfgEntry *e = cfg_user_entry(i);
+        if (!e->section[0]) continue;
+        sb_puts(out, "\n["); sb_puts(out, e->section); sb_puts(out, "]\n");
+        for (int j = i; j < unc; j++) {
+            if (used && used[j]) continue;
+            CfgEntry *e2 = cfg_user_entry(j);
+            if (strcmp(e2->section, e->section)) continue;
+            sb_puts(out, e2->key); sb_puts(out, " = ");
+            emit_cfg_val(out, e2);
+            sb_putc(out, '\n');
+            if (used) used[j] = 1;
+        }
+    }
+}
+static void print_filtered_config(const char *text, usize len, int nnames, char **names) {
+    static const char warn[] = "# Warning: This config does not include keys that have an unset value\n\n";
+    char headers[256][256];
+    int nhdr = 0;
+    {
+        const char *p = text, *end = text + len;
+        while (p < end) {
+            const char *nl = p;
+            while (nl < end && *nl != '\n') nl++;
+            usize ll = (usize)(nl - p);
+            if (ll > 2 && p[0] == '[' && p[1] != '[') {
+                usize so = 0, k = 1;
+                while (k < ll && p[k] != ']' && so < 255) headers[nhdr][so++] = p[k++];
+                headers[nhdr][so] = 0;
+                nhdr++;
+            }
+            p = (nl < end) ? nl + 1 : end;
+        }
+    }
+    struct Req { char section[256]; char key[128]; };
+    struct Group { char section[256]; int whole; struct Req keys[16]; int nkeys; };
+    struct Group groups[32];
+    int ngroups = 0;
+    for (int i = 0; i < nnames; i++) {
+        const char *nm = names[i];
+        char sec[256] = "", key[128] = "";
+        int whole = 0;
+        int is_hdr = 0;
+        for (int h = 0; h < nhdr; h++) if (!strcmp(headers[h], nm)) { is_hdr = 1; break; }
+        if (is_hdr) {
+            usize sl = strlen(nm); if (sl >= sizeof(sec)) sl = sizeof(sec) - 1;
+            memcpy(sec, nm, sl); whole = 1;
+        } else {
+            const char *dot = NULL;
+            for (const char *q = nm; *q; q++) if (*q == '.') dot = q;
+            if (dot) {
+                usize sl = (usize)(dot - nm); if (sl >= sizeof(sec)) sl = sizeof(sec) - 1;
+                memcpy(sec, nm, sl);
+                usize kl = strlen(dot + 1); if (kl >= sizeof(key)) kl = sizeof(key) - 1;
+                memcpy(key, dot + 1, kl);
+            } else {
+                usize sl = strlen(nm); if (sl >= sizeof(sec)) sl = sizeof(sec) - 1;
+                memcpy(sec, nm, sl);
+                whole = 1;
+            }
+        }
+        int gi = -1;
+        for (int g = 0; g < ngroups; g++) if (!strcmp(groups[g].section, sec)) { gi = g; break; }
+        if (gi < 0 && ngroups < 32) {
+            gi = ngroups++;
+            zero_mem(&groups[gi], sizeof(groups[gi]));
+            usize sl = strlen(sec); if (sl >= sizeof(groups[gi].section)) sl = sizeof(groups[gi].section) - 1;
+            memcpy(groups[gi].section, sec, sl);
+        }
+        if (gi >= 0) {
+            if (whole) groups[gi].whole = 1;
+            else if (key[0] && groups[gi].nkeys < 16) {
+                struct Req *r = &groups[gi].keys[groups[gi].nkeys++];
+                usize kl = strlen(key); if (kl >= sizeof(r->key)) kl = sizeof(r->key) - 1;
+                memcpy(r->key, key, kl); r->key[kl] = 0;
             }
         }
     }
-    sb_flush_fd(&out, 1);
+    sys_write(1, warn, sizeof(warn) - 1);
+    for (int g = 0; g < ngroups; g++) {
+        struct Group *gr = &groups[g];
+        const char *p = text, *end = text + len;
+        int in_sec = 0, found = 0, skip_balance = 0;
+        while (p < end) {
+            const char *nl = p;
+            while (nl < end && *nl != '\n') nl++;
+            usize ll = (usize)(nl - p);
+            int is_header = (ll > 2 && p[0] == '[' && p[1] != '[');
+            if (is_header) {
+                char sec[256]; usize so = 0, k = 1;
+                while (k < ll && p[k] != ']' && so < sizeof(sec) - 1) sec[so++] = p[k++];
+                sec[so] = 0;
+                if (!found && in_sec) { in_sec = 0; }
+                if (!strcmp(sec, gr->section)) {
+                    found = 1; in_sec = 1;
+                    sys_write(1, p, ll); sys_write(1, "\n", 1);
+                    skip_balance = 0;
+                } else if (in_sec) {
+                    sys_write(1, "\n", 1);
+                    in_sec = 0;
+                    break;
+                }
+                p = (nl < end) ? nl + 1 : end;
+                continue;
+            }
+            if (in_sec) {
+                if (skip_balance > 0) {
+                    for (usize k = 0; k < ll; k++) {
+                        if (p[k] == '[') skip_balance++;
+                        else if (p[k] == ']') skip_balance--;
+                    }
+                    sys_write(1, p, ll); sys_write(1, "\n", 1);
+                } else if (gr->whole) {
+                    if (ll == 0) { /* trailing blank before next header: handled on break */ }
+                    else { sys_write(1, p, ll); sys_write(1, "\n", 1); }
+                } else {
+                    usize ki = 0;
+                    while (ki < ll && (p[ki] == ' ' || p[ki] == '\t')) ki++;
+                    usize ks = ki;
+                    while (ki < ll && p[ki] != '=' && p[ki] != ' ' && p[ki] != '\t') ki++;
+                    usize ke = ki;
+                    int want = 0;
+                    for (int r = 0; r < gr->nkeys; r++) {
+                        if (strlen(gr->keys[r].key) == ke - ks && !memcmp(gr->keys[r].key, p + ks, ke - ks)) { want = 1; break; }
+                    }
+                    if (want) {
+                        sys_write(1, p, ll); sys_write(1, "\n", 1);
+                        const char *eq = NULL;
+                        for (usize z = 0; z < ll; z++) if (p[z] == '=') { eq = p + z; break; }
+                        if (eq) {
+                            int bal = 0;
+                            for (const char *q = eq + 1; q < p + ll; q++) {
+                                if (*q == '[') bal++;
+                                else if (*q == ']') bal--;
+                            }
+                            if (bal > 0) skip_balance = bal;
+                        }
+                    }
+                }
+            }
+            p = (nl < end) ? nl + 1 : end;
+        }
+        if (found && in_sec) sys_write(1, "\n", 1);
+    }
 }
 int cmd_print_config(int argc, char **argv) {
-    int is_default = 0; int start = 2;
+    int is_default = 0;
+    char *names[64]; int nnames = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "-d") || !strcmp(argv[i], "--default")) is_default = 1;
-        else if (argv[i][0] != '-') break;
+        else if (argv[i][0] == '-') continue;
+        else if (nnames < 64) names[nnames++] = argv[i];
     }
-    (void)start;
     config_load(NULL);
+    char stackbuf[8192];
+    SB out; sb_init(&out, stackbuf, sizeof(stackbuf));
     if (is_default) {
         usize dlen = 0;
         const char *def = asset_get("default-config", &dlen);
-        if (def) sys_write(1, def, dlen);
-        return 0;
+        if (def) sb_putn(&out, def, dlen);
+    } else {
+        build_default_config_patched(&out);
     }
-    print_default_config_patched();
+    if (nnames > 0) print_filtered_config(out.buf, out.len, nnames, names);
+    else if (out.len) sys_write(1, out.buf, out.len);
     return 0;
 }
 
@@ -631,7 +881,11 @@ int cmd_init(int argc, char **argv) {
     SB nm; char nb[64]; sb_init(&nm, nb, sizeof(nb));
     sb_puts(&nm, full ? "initfull:" : "init:");
     sb_puts(&nm, shell);
-    memcpy(assetname, nb, nm.len + 1);
+    if (nm.len >= sizeof(assetname)) {
+        sys_write(2, "error: unsupported shell\n", 25);
+        return 2;
+    }
+    memcpy(assetname, nm.buf, nm.len + 1);
     usize len = 0;
     if (!asset_get(assetname, &len)) {
         sb_clear(&nm);
@@ -650,7 +904,7 @@ int cmd_completions(int argc, char **argv) {
     if (!shell) { sys_write(2, "error: missing shell\n", 21); return 2; }
     const char *name;
     if (!strcmp(shell, "nushell")) name = "completions:nushell";
-    else if (!strcmp(shell, "nu")) name = "completions:nushell";
+    else if (!strcmp(shell, "powershell") || !strcmp(shell, "pwsh") || !strcmp(shell, "power-shell")) name = "completions:powershell";
     else {
         static char nb[64];
         usize l = strlen(shell); if (l > 50) l = 50;
@@ -695,6 +949,12 @@ int cmd_preset(int argc, char **argv) {
         return 2;
     }
     if (output) {
+        if (!force && file_exists(output)) {
+            char ebm[512]; SB es; sb_init(&es, ebm, sizeof(ebm));
+            sb_puts(&es, "error: preset file already exists at '"); sb_puts(&es, output);
+            sb_puts(&es, "'\n"); sb_flush_fd(&es, 2);
+            return 1;
+        }
         i64 fd = sys_openat(AT_FDCWD, output, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0) { sys_write(2, "error: cannot write output\n", 27); return 1; }
         sys_write((int)fd, d, len);
@@ -708,10 +968,16 @@ int cmd_session(int argc, char **argv) {
     (void)argc; (void)argv;
     const char *alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     unsigned char rnd[16];
-    i64 got = sys_getrandom(rnd, sizeof(rnd), 0);
-    if (got < 0) {
+    i64 got = 0;
+    for (int tries = 0; tries < 16 && got < (i64)sizeof(rnd); tries++) {
+        i64 n = sys_getrandom(rnd + got, sizeof(rnd) - (usize)got, 0);
+        if (n > 0) got += n;
+        else if (n < 0) break;
+    }
+    if (got < (i64)sizeof(rnd)) {
         i64 t = now_ms();
-        for (int i = 0; i < 16; i++) rnd[i] = (unsigned char)((t >> (i % 8)) ^ (i * 37 + (int)sc0(SYS_getpid)));
+        for (usize i = (usize)got; i < sizeof(rnd); i++)
+            rnd[i] = (unsigned char)((t >> (i % 8)) ^ (i * 37 + (usize)sc0(SYS_getpid)));
     }
     char key[20];
     for (int i = 0; i < 16; i++) key[i] = alphabet[rnd[i] % 62];
@@ -772,7 +1038,8 @@ int cmd_toggle(int argc, char **argv) {
                 if (!strcmp(ktmp, key)) {
                     const char *v = line + ke;
                     while (v < line + ll && (*v == ' ' || *v == '\t' || *v == '=')) v++;
-                    const char *ve = v; while (ve < line + ll) ve++;
+                    const char *ve = v;
+                    while (ve < line + ll && *ve != ' ' && *ve != '\t' && *ve != '#') ve++;
                     key_val_start = v; key_val_end = ve; found = 1;
                     break;
                 }
@@ -797,9 +1064,14 @@ int cmd_toggle(int argc, char **argv) {
     while (v < key_val_end && (*v == ' ' || *v == '\t')) v++;
     if ((usize)(key_val_end - v) >= 4 && !strncmp(v, "true", 4)) is_true = 1;
     else if ((usize)(key_val_end - v) >= 5 && !strncmp(v, "false", 5)) is_false = 1;
+    if (!is_true && !is_false) {
+        char msg[256]; SB es; sb_init(&es, msg, sizeof(msg));
+        sb_puts(&es, "Given config key '"); sb_puts(&es, key); sb_puts(&es, "' must be in 'boolean' format\n");
+        sb_flush_fd(&es, 2);
+        return 1;
+    }
     if (is_true) sb_puts(&out, "false");
-    else if (is_false) sb_puts(&out, "true");
-    else { sb_puts(&out, "true"); }
+    else sb_puts(&out, "true");
     usize rest = (usize)((text + len) - key_val_end);
     if (rest) sb_putn(&out, key_val_end, rest);
     (void)out_line; (void)target_sec; (void)section_start;
@@ -811,7 +1083,9 @@ int cmd_toggle(int argc, char **argv) {
 }
 int cmd_statusline(int argc, char **argv) {
     PromptOpts o; opts_init(&o);
-    parse_prompt_opts(argc, argv, 2, &o, NULL);
+    int _rc = parse_prompt_opts(argc, argv, 2, &o, NULL);
+    if (_rc == -2) return 0;
+    if (_rc < 0) return 2;
     /* provider argument ignored for now; render prompt */
     setup_context(&o);
     config_load(NULL);
@@ -828,6 +1102,9 @@ int cmd_statusline(int argc, char **argv) {
 }
 int cmd_config(int argc, char **argv) {
     const char *path = cfg_user_path();
+    for (int ci = 2; ci < argc; ci++) {
+        if (!strcmp(argv[ci], "-h") || !strcmp(argv[ci], "--help")) { print_help(); return 0; }
+    }
     if (argc >= 4) {
         /* set key value: append to config */
         const char *key = argv[2], *val = argv[3];
@@ -844,17 +1121,32 @@ int cmd_config(int argc, char **argv) {
         sys_close((int)fd);
         return 0;
     }
+    if (argc == 3) {
+        const char *e2 = "error: the following required arguments were not provided:\n  <VALUE>\n\nUsage: starship config <NAME> <VALUE>\n";
+        sys_write(2, e2, strlen(e2));
+        return 2;
+    }
     if (argc >= 3) { sys_write(1, path, strlen(path)); sys_write(1, "\n", 1); return 0; }
-    const char *ed = get_env("EDITOR");
+    const char *ed = get_env("VISUAL");
+    if (!ed || !*ed) ed = get_env("EDITOR");
     if (ed && *ed) {
         char cmd[1400];
         int n = 0;
-        for (const char *p = ed; *p && n < 1300; p++) cmd[n++] = *p;
+        for (const char *p = ed; *p && n < 1200; p++) cmd[n++] = *p;
         cmd[n++] = ' ';
         for (const char *p = path; *p && n < 1390; p++) cmd[n++] = *p;
         cmd[n] = 0;
-        CmdResult res;
-        run_command(cmd, NULL, 30000, &res, 1);
+        char argbuf[1400];
+        char *argv[32];
+        int an = split_argv(cmd, argbuf, sizeof(argbuf), argv, 32);
+        if (an > 0) {
+            char resolved[1024];
+            if (!strchr(argv[0], '/')) {
+                const char *fp = find_in_path(argv[0], resolved, sizeof(resolved));
+                if (fp) argv[0] = resolved;
+            }
+            spawn_interactive(argv);
+        }
         return 0;
     }
     sys_write(1, path, strlen(path)); sys_write(1, "\n", 1);
@@ -864,7 +1156,7 @@ int cmd_bug_report(int argc, char **argv) {
     (void)argc; (void)argv;
     const char *t =
         "### Starship bug report\n\n"
-        "#### Version\n\nstarship 1.28.0\n\n"
+        "#### Version\n\nstarship 1.28.1\n\n"
         "#### Shell\n\n" ;
     sys_write(1, t, strlen(t));
     sys_write(1, star_shell(), strlen(star_shell()));

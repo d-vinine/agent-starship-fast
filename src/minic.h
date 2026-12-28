@@ -375,6 +375,8 @@ extern i64 g_pipestatus[16];
 extern int g_pipestatus_n;
 extern int g_have_pipestatus;
 extern int g_arg_path_set;
+extern int g_status_invalid;
+extern int g_dur_invalid;
 extern ModuleTiming g_timings[128];
 extern int g_timing_count;
 extern int g_timing_enabled;
@@ -418,6 +420,7 @@ typedef struct {
 } CmdResult;
 int run_command(const char *cmd, char *const *envp, int timeout_ms, CmdResult *res, int with_shell);
 int spawn_capture(char *const argv[], int timeout_ms, CmdResult *res);
+int spawn_interactive(char *const argv[]);
 int spawn_capture_ex(char *const argv[], int timeout_ms, CmdResult *res, int merge_err);
 int split_argv(const char *cmd, char *buf, usize bufsz, char **argv, int maxargv);
 const char *find_in_path(const char *name, char *out, usize cap);
@@ -432,14 +435,19 @@ int command_version(const char *name, const char *cmd_fmt, char *ver_out, usize 
 /* git */
 typedef struct {
     int is_repo;
+    int is_bare;
+    int has_upstream;
     char root[1024];
     char branch[256];
+    char remote_name[128];
     char remote_branch[256];
     char commit[64];
     char tag[64];
     char state[64];
     int prog_cur, prog_tot;
     int staged, modified, untracked, conflicted, deleted, renamed, stashed, typechanged;
+    int worktree_added, worktree_deleted, worktree_modified, worktree_typechanged;
+    int index_added, index_deleted, index_modified, index_typechanged;
     int ahead, behind;
     char status_code[8];
     int status_all;
@@ -450,6 +458,7 @@ typedef struct {
     int is_detached;
 } GitInfo;
 void git_reset(void);
+void sha1_hex_buf(const void *data, usize len, char out[41]);
 int zlib_inflate(const u8 *in, usize inlen, u8 *out, usize outcap, usize *outlen);
 GitInfo *git_info(const char *path);
 

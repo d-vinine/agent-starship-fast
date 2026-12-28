@@ -43,7 +43,7 @@ dotfiles (`eval "$(starship init zsh)"`, etc.):
 - In the template, change `vbin bin/starship-fast` to
   `vbin bin/starship-fast usr/bin/starship`
 - Uncomment `conflicts="starship>=0"` / `replaces="starship>=0"` (and optionally
-  `provides="starship-1.28.0_1"`).
+  `provides="starship-1.28.1_1"`).
 - Uninstall Void's `starship` first if xbps complains about file conflicts:
   `doas xbps-remove -R starship`, then install this package.
 

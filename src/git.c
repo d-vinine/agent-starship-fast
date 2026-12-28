@@ -146,6 +146,13 @@ static void bytes_to_hex(const u8 *b, int n, char *out) {
     out[n*2] = 0;
 }
 
+void sha1_hex_buf(const void *data, usize len, char out[41]) {
+    Sha1 s; sha1_init(&s);
+    sha1_update(&s, data, len);
+    u8 d[20]; sha1_final(&s, d);
+    bytes_to_hex(d, 20, out);
+}
+
 /* ---------- zlib/DEFLATE inflate ---------- */
 typedef struct {
     const u8 *in; usize inlen, inpos;
@@ -327,24 +334,30 @@ static GitInfo g_git;
 static int g_git_valid = 0;
 static char g_git_root[1024];
 static char g_git_dir[1024];
-static char g_git_path_input[1024];
 
 typedef struct __attribute__((packed)) {
     char *path;
     u8 sha[20];
     u32 idx_size;
     u32 idx_mtime_s;
+    u32 idx_mtime_ns;
     u32 idx_mode;
     u8 idx_stage;
-    u8 flags; /* 1 has_idx, 2 has_head, 8 wk_mod, 16 wk_del, 32 wk_type, 64 staged_mod */
+    u16 flags;
 } GitRec;
-#define RF_VISITED 4
 #define RF_HAS_IDX 1
 #define RF_HAS_HEAD 2
+#define RF_VISITED 4
 #define RF_WK_MOD 8
 #define RF_WK_DEL 16
 #define RF_WK_TYPE 32
 #define RF_STAGED_MOD 64
+#define RF_IDX_TYPE 128
+#define RF_PAIRED 256
+#define RF_ITA 512
+
+static u32 g_index_mtime_sec = 0;
+static int g_is_gitlink(const GitRec *r) { return (r->idx_mode & 0170000) == 0160000; }
 
 static GitRec *g_recs = NULL;
 static int g_nrecs = 0, g_reccap = 0;
@@ -469,10 +482,10 @@ static int read_obj_header(const char *sha_hex, const char *want_type, const u8 
     if (fulllen) *fulllen = olen;
     return 0;
 }
-static int resolve_ref(const char *ref, char out[41]) {
+static int resolve_ref_in(const char *gitdir, const char *ref, char out[41]) {
     char p[1200];
     int n = 0;
-    for (const char *x = g_git_dir; *x && n < 1100; x++) p[n++] = *x;
+    for (const char *x = gitdir; *x && n < 1100; x++) p[n++] = *x;
     p[n++] = '/';
     for (const char *x = ref; *x && n < 1190; x++) p[n++] = *x;
     p[n] = 0;
@@ -483,7 +496,7 @@ static int resolve_ref(const char *ref, char out[41]) {
     }
     /* packed-refs */
     char pp[1200]; int pn = 0;
-    for (const char *x = g_git_dir; *x && pn < 1100; x++) pp[pn++] = *x;
+    for (const char *x = gitdir; *x && pn < 1100; x++) pp[pn++] = *x;
     for (const char *x = "/packed-refs"; *x; x++) pp[pn++] = *x;
     pp[pn] = 0;
     txt = read_file_cstr(pp, 1024 * 1024, &len);
@@ -493,7 +506,7 @@ static int resolve_ref(const char *ref, char out[41]) {
     while (line && *line) {
         const char *nl = strchr(line, '\n');
         usize ll = nl ? (usize)(nl - line) : strlen(line);
-        if (ll > 41 && line[40] == ' ' && ll - 41 >= rlen && !memcmp(line + 41, ref, rlen)) {
+        if (ll == 41 + rlen && line[40] == ' ' && !memcmp(line + 41, ref, rlen)) {
             memcpy(out, line, 40); out[40] = 0; return 0;
         }
         if (!nl) break;
@@ -501,9 +514,11 @@ static int resolve_ref(const char *ref, char out[41]) {
     }
     return -1;
 }
+static int resolve_ref(const char *ref, char out[41]) {
+    return resolve_ref_in(g_git_dir, ref, out);
+}
 
 static int head_tree_sha(char tree_hex[41]) {
-    char ref[256]; ref[0] = 0;
     char head[1200]; int n = 0;
     for (const char *x = g_git_dir; *x && n < 1100; x++) head[n++] = *x;
     for (const char *x = "/HEAD"; *x; x++) head[n++] = *x;
@@ -638,7 +653,8 @@ static void apply_head_entry(const char *path, u32 mode, const u8 *sha) {
     GitRec *r = &g_recs[ri];
     u32 nm = mode | 0100000;
     if (r->flags & RF_HAS_IDX) {
-        if (r->idx_mode != nm || memcmp(r->sha, sha, 20) != 0) r->flags |= RF_STAGED_MOD;
+        if (r->idx_mode != nm) r->flags |= RF_IDX_TYPE;
+        else if (memcmp(r->sha, sha, 20) != 0) r->flags |= RF_STAGED_MOD;
     } else {
         memcpy(r->sha, sha, 20); r->idx_mode = nm;
     }
@@ -696,8 +712,6 @@ static void parse_tree_rec(const u8 *body, usize blen, const char *prefix) {
             parse_tree(th, path);
             g_tree_depth--;
             if (g_tree_fallback) return;
-        } else if ((mode & 0170000) == 0160000) {
-            /* submodule skip */
         } else {
             u32 nm = mode | 0100000;
             apply_head_entry(path, mode, sha);
@@ -720,6 +734,8 @@ static int parse_index_file(const char *gitdir) {
     p[n] = 0;
     i64 fd = sys_openat(AT_FDCWD, p, O_RDONLY, 0);
     if (fd < 0) return -1;
+    struct kstat ist;
+    if (sys_fstat((int)fd, &ist) == 0) g_index_mtime_sec = (u32)ist.st_mtim.sec;
     IdxReader r; r.fd = (int)fd; r.pos = 0; r.len = 0; r.err = 0;
     u8 hdr[12];
     ir_read(&r, hdr, 12);
@@ -742,10 +758,16 @@ static int parse_index_file(const char *gitdir) {
         if (r.err) break;
         u16 flags = (u16)((ent[60] << 8) | ent[61]);
         usize fixed = 62;
-        if (ver == 3 && (flags & 0x4000)) { ir_read(&r, ent + 62, 2); fixed = 64; }
+        u16 extflags = 0;
+        if (ver == 3 && (flags & 0x4000)) {
+            ir_read(&r, ent + 62, 2);
+            fixed = 64;
+            extflags = (u16)((ent[62] << 8) | ent[63]);
+        }
         u32 mode = ((u32)ent[24]<<24)|((u32)ent[25]<<16)|((u32)ent[26]<<8)|ent[27];
         u32 size = ((u32)ent[36]<<24)|((u32)ent[37]<<16)|((u32)ent[38]<<8)|ent[39];
         i64 mt = (i64)(((u32)ent[8]<<24)|((u32)ent[9]<<16)|((u32)ent[10]<<8)|ent[11]);
+        u32 mtn = ((u32)ent[12]<<24)|((u32)ent[13]<<16)|((u32)ent[14]<<8)|ent[15];
         u16 nl = flags & 0x0fff;
         char path[1024];
         usize nlen = 0;
@@ -774,7 +796,9 @@ static int parse_index_file(const char *gitdir) {
             rec->idx_mode = mode;
             rec->idx_size = size;
             rec->idx_mtime_s = (u32)mt;
+            rec->idx_mtime_ns = mtn;
             rec->idx_stage = (u8)((flags >> 12) & 3);
+            if (extflags & 0x2000) rec->flags |= RF_ITA;
             memcpy(rec->sha, ent + 40, 20);
         }
     }
@@ -782,62 +806,172 @@ static int parse_index_file(const char *gitdir) {
     return 0;
 }
 
-/* simple .gitignore support (remember lines in arena) */
-static char **g_ignore = NULL; static int g_ignore_n = 0;
-static void load_gitignore(const char *root) {
-    char p[1200]; path_join(p, sizeof(p), root, ".gitignore");
-    usize len;
-    char *txt = read_file_cstr(p, 64 * 1024, &len);
+/* ---------- gitignore ---------- */
+typedef struct {
+    char *pat;
+    char *base;
+    u8 negate, dir_only, has_slash;
+} IgnoreRule;
+static IgnoreRule *g_rules = NULL;
+static int g_nrules = 0, g_rulecap = 0;
+
+static void rules_push(IgnoreRule r) {
+    if (g_nrules >= g_rulecap) {
+        int nc = g_rulecap ? g_rulecap * 2 : 64;
+        IgnoreRule *nr = (IgnoreRule*)arena_alloc_raw(sizeof(IgnoreRule) * (usize)nc);
+        if (!nr) return;
+        if (g_nrules) memcpy(nr, g_rules, sizeof(IgnoreRule) * (usize)g_nrules);
+        g_rules = nr; g_rulecap = nc;
+    }
+    g_rules[g_nrules++] = r;
+}
+
+static int wm(const char *pat, const char *str) {
+    while (*pat) {
+        if (*pat == '\\' && pat[1]) {
+            pat++;
+            if (*pat != *str) return 0;
+            pat++; str++;
+            continue;
+        }
+        if (*pat == '*') {
+            int stars = 0;
+            while (*pat == '*') { stars++; pat++; }
+            if (stars >= 2) {
+                if (*pat == '/') {
+                    pat++;
+                    if (!*pat) return 1;
+                    if (wm(pat, str)) return 1;
+                    const char *s2 = str;
+                    while (*s2) {
+                        if (*s2 == '/') { if (wm(pat, s2 + 1)) return 1; }
+                        s2++;
+                    }
+                    return 0;
+                }
+                if (!*pat) return 1;
+                for (const char *s2 = str; ; s2++) {
+                    if (wm(pat, s2)) return 1;
+                    if (!*s2) return 0;
+                }
+            }
+            if (!*pat) {
+                for (const char *s2 = str; *s2; s2++) if (*s2 == '/') return 0;
+                return 1;
+            }
+            for (const char *s2 = str; ; s2++) {
+                if (wm(pat, s2)) return 1;
+                if (!*s2 || *s2 == '/') return 0;
+            }
+        }
+        if (*pat == '?') {
+            if (!*str || *str == '/') return 0;
+            pat++; str++; continue;
+        }
+        if (*pat == '[') {
+            const char *p2 = pat + 1;
+            int neg = 0;
+            if (*p2 == '!' || *p2 == '^') { neg = 1; p2++; }
+            char c = *str;
+            if (!c || c == '/') return 0;
+            int matched = 0, first = 1;
+            while (*p2 && (*p2 != ']' || first)) {
+                first = 0;
+                if (p2[0] && p2[1] == '-' && p2[2] && p2[2] != ']') {
+                    if (c >= p2[0] && c <= p2[2]) matched = 1;
+                    p2 += 3;
+                } else {
+                    if (c == *p2) matched = 1;
+                    p2++;
+                }
+            }
+            if (*p2 == ']') p2++;
+            if (matched == neg) return 0;
+            pat = p2; str++; continue;
+        }
+        if (*pat != *str) return 0;
+        pat++; str++;
+    }
+    return *str == 0;
+}
+
+static void ignore_add_line(const char *line, usize ll, const char *base) {
+    while (ll > 0 && line[ll-1] == '\r') ll--;
+    while (ll > 0 && line[ll-1] == ' ' && !(ll >= 2 && line[ll-2] == '\\')) ll--;
+    if (ll == 0) return;
+    if (line[0] == '#') return;
+    IgnoreRule r; zero_mem(&r, sizeof(r));
+    int i = 0;
+    if (line[0] == '!' && ll > 1) { r.negate = 1; i = 1; }
+    else if (line[0] == '\\' && ll > 1 && (line[1] == '#' || line[1] == '!' || line[1] == ' ')) i = 1;
+    if (ll > (usize)i && line[ll-1] == '/') { r.dir_only = 1; ll--; }
+    if (ll <= (usize)i) return;
+    if (line[i] == '/') { r.has_slash = 1; i++; }
+    for (usize k = (usize)i; k < ll; k++) if (line[k] == '/') { r.has_slash = 1; break; }
+    usize pl = ll - (usize)i;
+    if (pl == 0) return;
+    r.pat = xstrndup(line + i, pl);
+    if (!r.pat) return;
+    const char *bs = base ? base : "";
+    r.base = xstrndup(bs, strlen(bs));
+    rules_push(r);
+}
+
+static void load_ignore_file(const char *path, const char *base) {
+    usize len = 0;
+    char *txt = read_file_cstr(path, 256 * 1024, &len);
     if (!txt) return;
     const char *line = txt;
     while (line && *line) {
         const char *nl = strchr(line, '\n');
         usize ll = nl ? (usize)(nl - line) : strlen(line);
-        while (ll > 0 && (line[ll-1] == '\r' || line[ll-1] == ' ')) ll--;
-        if (ll > 0 && line[0] != '#') {
-            char **ni = (char**)arena_alloc(sizeof(char*) * (usize)(g_ignore_n + 1));
-            if (!ni) break;
-            if (g_ignore_n) memcpy(ni, g_ignore, sizeof(char*) * (usize)g_ignore_n);
-            ni[g_ignore_n++] = xstrndup(line, ll);
-            g_ignore = ni;
-        }
+        ignore_add_line(line, ll, base);
         if (!nl) break;
         line = nl + 1;
     }
 }
-static int glob_match(const char *pat, const char *s) {
-    while (*pat) {
-        if (*pat == '*') {
-            while (*pat == '*') pat++;
-            if (!*pat) return 1;
-            while (*s) { if (glob_match(pat, s)) return 1; s++; }
-            return 0;
-        }
-        if (*pat == '?') { if (!*s) return 0; pat++; s++; continue; }
-        if (*pat != *s) return 0;
-        pat++; s++;
+
+static void load_gitignore_dir(const char *rel) {
+    char dirp[1400];
+    if (rel && *rel) {
+        int n = 0;
+        for (const char *x = g_git_root; *x && n < 1000; x++) dirp[n++] = *x;
+        dirp[n++] = '/';
+        for (const char *x = rel; *x && n < 1300; x++) dirp[n++] = *x;
+        dirp[n] = 0;
+    } else {
+        usize n = strlen(g_git_root);
+        if (n >= sizeof(dirp)) n = sizeof(dirp) - 1;
+        memcpy(dirp, g_git_root, n); dirp[n] = 0;
     }
-    return *s == 0;
+    char p[1500];
+    path_join(p, sizeof(p), dirp, ".gitignore");
+    load_ignore_file(p, rel ? rel : "");
 }
-static int is_ignored(const char *rel) {
-    for (int i = 0; i < g_ignore_n; i++) {
-        char *pat = g_ignore[i];
-        usize pl = strlen(pat);
-        if (pl == 0) continue;
-        const char *base = rel; const char *slash = strchr(rel, '/');
-        /* last component */
-        const char *last = rel; for (const char *p = rel; *p; p++) if (*p == '/') last = p + 1;
-        if (pat[pl-1] == '/') {
-            /* directory pattern: match any path component */
-            if (glob_match(pat, rel) && strlen(rel) >= pl) return 1;
-            if (glob_match(pat, last)) return 1;
-            continue;
+
+static int is_ignored(const char *rel, int is_dir) {
+    int ignored = 0;
+    for (int i = 0; i < g_nrules; i++) {
+        IgnoreRule *r = &g_rules[i];
+        const char *p = rel;
+        if (r->base && r->base[0]) {
+            usize bl = strlen(r->base);
+            if (strncmp(rel, r->base, bl) != 0) continue;
+            if (rel[bl] != '/') continue;
+            p = rel + bl + 1;
         }
-        if (glob_match(pat, rel)) return 1;
-        if (!strchr(pat, '/') && glob_match(pat, last)) return 1;
-        (void)base; (void)slash;
+        if (r->dir_only && !is_dir) continue;
+        int m;
+        if (!r->has_slash) {
+            const char *bn = p;
+            for (const char *q = p; *q; q++) if (*q == '/') bn = q + 1;
+            m = wm(r->pat, bn);
+        } else {
+            m = wm(r->pat, p);
+        }
+        if (m) ignored = !r->negate;
     }
-    return 0;
+    return ignored;
 }
 
 static void stat_compare_rec(GitRec *r, int dirfd, const char *name, const char *relpath, struct kstat *stp) {
@@ -848,25 +982,74 @@ static void stat_compare_rec(GitRec *r, int dirfd, const char *name, const char 
     u32 it = r->idx_mode & S_IFMT;
     if ((t == S_IFLNK) != (it == S_IFLNK)) { r->flags |= RF_WK_TYPE; return; }
     int size_diff = ((u64)st.st_size != (u64)r->idx_size);
-    int time_diff = ((u32)st.st_mtim.sec != r->idx_mtime_s);
+    int time_diff = ((u32)st.st_mtim.sec != r->idx_mtime_s || (u32)st.st_mtim.nsec != r->idx_mtime_ns);
+    int racily_clean = (g_index_mtime_sec != 0 && r->idx_mtime_s >= g_index_mtime_sec);
     if (size_diff) {
         r->flags |= RF_WK_MOD;
-    } else if (time_diff) {
+    } else if (time_diff || racily_clean) {
         u8 sha[20];
         if (t == S_IFLNK) symlink_sha1_at(dirfd, name, relpath, sha);
         else blob_sha1_file_at_sz(dirfd, name, (i64)st.st_size, sha);
         if (memcmp(sha, r->sha, 20) != 0) r->flags |= RF_WK_MOD;
     }
-    if ((r->idx_mode & 0111) != (st.st_mode & 0111)) {
-        if (!(r->idx_mode & S_IFLNK)) {
-            u8 sha[20]; blob_sha1_file_at_sz(dirfd, name, (i64)st.st_size, sha);
-            if (memcmp(sha, r->sha, 20) != 0) r->flags |= RF_WK_MOD;
+    if (!(it == S_IFLNK) && ((r->idx_mode & 0111) != (st.st_mode & 0111))) r->flags |= RF_WK_MOD;
+}
+
+static int gitdir_for_worktree(const char *full, char *out, usize cap) {
+    char gp[1400];
+    path_join(gp, sizeof(gp), full, ".git");
+    struct kstat st;
+    if (sys_lkstat(gp, &st) != 0) return 0;
+    if ((st.st_mode & S_IFMT) == S_IFDIR) {
+        usize l = strlen(gp); if (l >= cap) l = cap - 1;
+        memcpy(out, gp, l); out[l] = 0; return 1;
+    }
+    if ((st.st_mode & S_IFMT) == S_IFREG) {
+        char *txt = read_file_cstr(gp, 1024, NULL);
+        if (txt && cstr_has_prefix(txt, "gitdir: ")) {
+            char *gd = txt + 8;
+            char *nl = (char*)strchr(gd, '\n'); if (nl) *nl = 0;
+            char resolved[1400];
+            if (gd[0] == '/') snprintf_simple(resolved, sizeof(resolved), "%s", gd);
+            else path_join(resolved, sizeof(resolved), full, gd);
+            usize l = strlen(resolved); if (l >= cap) l = cap - 1;
+            memcpy(out, resolved, l); out[l] = 0; return 1;
         }
     }
+    return 0;
+}
+static int read_head_sha_in(const char *gitdir, char out[41]) {
+    char hp[1400]; path_join(hp, sizeof(hp), gitdir, "HEAD");
+    usize len = 0;
+    char *txt = read_file_cstr(hp, 512, &len);
+    if (!txt) return -1;
+    char *nl = (char*)strchr(txt, '\n'); if (nl) *nl = 0;
+    if (cstr_has_prefix(txt, "ref: ")) return resolve_ref_in(gitdir, txt + 5, out);
+    if (strlen(txt) >= 40) { memcpy(out, txt, 40); out[40] = 0; return 0; }
+    return -1;
+}
+static void path_under_root(char *out, usize cap, const char *rel) {
+    int n = 0;
+    for (const char *x = g_git_root; *x && n + (int)strlen(rel) + 2 < (int)cap && n < 1000; x++) out[n++] = *x;
+    if (n > 0 && out[n-1] != '/') out[n++] = '/';
+    for (const char *x = rel; *x && n < (int)cap - 1; x++) out[n++] = *x;
+    out[n] = 0;
+}
+static void handle_submodule(const char *relp, GitRec *r) {
+    r->flags |= RF_VISITED;
+    if (cfg_bool("git_status", "ignore_submodules", 0)) return;
+    char full[1400], subgit[1400];
+    path_under_root(full, sizeof(full), relp);
+    if (!gitdir_for_worktree(full, subgit, sizeof(subgit))) return;
+    char hsha[41];
+    if (read_head_sha_in(subgit, hsha) != 0) return;
+    char hex[41]; bytes_to_hex(r->sha, 20, hex);
+    if (strcmp(hex, hsha) != 0) r->flags |= RF_WK_MOD;
 }
 
 static char g_walk_static[4][4096];
 static void walk_worktree_fd(int dirfd, const char *rel, int depth) {
+    load_gitignore_dir(rel);
     char smallbuf[1024];
     char *buf = (depth < 4) ? g_walk_static[depth] : smallbuf;
     usize bufsz = (depth < 4) ? sizeof(g_walk_static[0]) : sizeof(smallbuf);
@@ -886,8 +1069,20 @@ static void walk_worktree_fd(int dirfd, const char *rel, int depth) {
             if (rl) { memcpy(relp, rel, rl); relp[rl] = '/'; memcpy(relp + rl + 1, d->name, nl + 1); }
             else memcpy(relp, d->name, nl + 1);
             u8 dtype = d->type;
+            if (dtype == 0) {
+                struct kstat st;
+                if (sys_fstatat(dirfd, d->name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+                    u32 m = st.st_mode & S_IFMT;
+                    dtype = (m == S_IFDIR) ? 4 : (m == S_IFLNK) ? 10 : 8;
+                }
+            }
             if (dtype == 4 /*DT_DIR*/) {
-                if (g_ignore_n && is_ignored(relp)) continue;
+                int gr = rec_find(relp, 0);
+                if (gr >= 0 && (g_recs[gr].flags & RF_HAS_IDX) && g_is_gitlink(&g_recs[gr])) {
+                    handle_submodule(relp, &g_recs[gr]);
+                    continue;
+                }
+                if (is_ignored(relp, 1)) continue;
                 i64 cfd = sys_openat(dirfd, d->name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
                 if (cfd >= 0) { walk_worktree_fd((int)cfd, relp, depth + 1); sys_close((int)cfd); }
             } else if (dtype == 2 || dtype == 6 || dtype == 1 || dtype == 12) {
@@ -903,16 +1098,7 @@ static void walk_worktree_fd(int dirfd, const char *rel, int depth) {
                     }
                     stat_compare_rec(&g_recs[ri], dirfd, d->name, relp, &st);
                 } else {
-                    if (dtype == 0) {
-                        struct kstat st;
-                        if (sys_fstatat(dirfd, d->name, &st, AT_SYMLINK_NOFOLLOW) == 0 && (st.st_mode & S_IFMT) == S_IFDIR) {
-                            if (g_ignore_n && is_ignored(relp)) continue;
-                            i64 cfd = sys_openat(dirfd, d->name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
-                            if (cfd >= 0) { walk_worktree_fd((int)cfd, relp, depth + 1); sys_close((int)cfd); }
-                            continue;
-                        }
-                    }
-                    if (!g_ignore_n || !is_ignored(relp)) g_git.untracked = 1;
+                    if (!is_ignored(relp, 0)) g_git.untracked++;
                 }
             }
         }
@@ -963,7 +1149,6 @@ static void git_read_branch(void) {
 
 static void git_read_state(void) {
     char p[1200];
-    struct statx st;
     #define CHECK_FILE(name, code) do { \
         int nn = 0; for (const char *x = g_git_dir; *x && nn < 1100; x++) p[nn++] = *x; \
         for (const char *x = "/" name; *x; x++) p[nn++] = *x; p[nn] = 0; \
@@ -1014,50 +1199,253 @@ static void git_read_state(void) {
     #undef CHECK_DIR
 }
 
+static void status_add_xy(char x, char y) {
+    if (x == 'A') g_git.index_added++;
+    else if (x == 'D') g_git.index_deleted++;
+    else if (x == 'M') g_git.index_modified++;
+    else if (x == 'T') g_git.index_typechanged++;
+    if (y == 'A') g_git.worktree_added++;
+    else if (y == 'D') g_git.worktree_deleted++;
+    else if (y == 'M') g_git.worktree_modified++;
+    else if (y == 'T') g_git.worktree_typechanged++;
+}
+static void status_finalize(void) {
+    g_git.deleted = g_git.index_deleted + g_git.worktree_deleted;
+    g_git.modified = g_git.worktree_modified + g_git.worktree_added;
+    g_git.staged = g_git.index_modified + g_git.index_added + g_git.index_typechanged;
+    g_git.typechanged = g_git.worktree_typechanged;
+}
+
+static int run_git_argv(char **argv, int timeout_ms, CmdResult *res) {
+    char gitpath[1024];
+    const char *gp = find_in_path("git", gitpath, sizeof(gitpath));
+    if (!gp) return -1;
+    argv[0] = (char*)gp;
+    return spawn_capture_ex(argv, timeout_ms, res, 0);
+}
+
 static void git_fallback_status(void) {
-    /* use git executable when objects are packed / index v4 */
-    char cmd[1600];
-    int n = 0;
-    const char *pre = "git -C '";
-    for (const char *x = pre; *x; x++) cmd[n++] = *x;
-    for (const char *x = g_git_root; *x && n < 1400; x++) cmd[n++] = *x;
-    const char *suf = "' status --porcelain";
-    for (const char *x = suf; *x; x++) cmd[n++] = *x;
-    cmd[n] = 0;
+    /* use git executable when objects are packed / index v4 / requested */
+    char *argv[8];
+    int ai = 0;
+    argv[ai++] = "git";
+    argv[ai++] = "-C";
+    argv[ai++] = (char*)g_git_root;
+    argv[ai++] = "status";
+    argv[ai++] = "--porcelain=2";
+    if (cfg_bool("git_status", "ignore_submodules", 0)) argv[ai++] = "--ignore-submodules=dirty";
+    argv[ai] = NULL;
     CmdResult res;
-    if (run_command(cmd, NULL, 500, &res, 1) != 0) return;
+    if (run_git_argv(argv, 500, &res) != 0) return;
+    if (res.exit_code != 0 && !res.outlen) return;
     const char *p = res.out;
-    usize end = res.outlen;
-    int idx_added = 0, idx_mod = 0, idx_del = 0, wt_mod = 0, wt_del = 0, untr = 0, conf = 0, ren = 0;
-    while (p < res.out + end && *p) {
+    const char *end = res.out + res.outlen;
+    while (p < end && *p) {
         const char *nl = strchr(p, '\n');
         usize ll = nl ? (usize)(nl - p) : strlen(p);
-        if (ll >= 2) {
-            char x = p[0], y = p[1];
-            if (x == '?' && y == '?') untr = 1;
-            else if (x == '!' && y == '!') {}
-            else if (x == 'U' || y == 'U' || (x == 'A' && y == 'A') || (x == 'D' && y == 'D')) conf = 1;
-            else {
-                if (x == 'R' || x == 'C') ren = 1;
-                else if (x == 'A' || x == 'M' || x == 'T' || x == 'D') {
-                    if (x == 'A') idx_added = 1;
-                    else if (x == 'D') idx_del = 1;
-                    else idx_mod = 1;
-                }
-                if (y == 'M' || y == 'T') wt_mod = 1;
-                else if (y == 'D') wt_del = 1;
-                else if (y == 'R' || y == 'C') ren = 1;
-            }
-        }
+        if (ll >= 4 && p[0] == '1' && p[1] == ' ') status_add_xy(p[2], p[3]);
+        else if (ll >= 4 && p[0] == '2' && p[1] == ' ') { g_git.renamed++; status_add_xy(p[2], p[3]); }
+        else if (ll >= 2 && p[0] == '?' && p[1] == ' ') g_git.untracked++;
+        else if (ll >= 2 && p[0] == 'u' && p[1] == ' ') g_git.conflicted++;
         if (!nl) break;
         p = nl + 1;
     }
-    g_git.conflicted = conf;
-    if (ren) g_git.renamed = 1;
-    else { g_git.staged = (idx_added || idx_mod); if (idx_del) g_git.deleted = 1; }
-    if (wt_mod) g_git.modified = 1;
-    if (wt_del) g_git.deleted = 1;
-    if (untr) g_git.untracked = 1;
+    status_finalize();
+}
+
+typedef struct {
+    char name[200];
+    u8 peeled[20];
+    u8 annotated;
+} TagRef;
+static TagRef *g_tags = NULL;
+static int g_ntags = 0, g_tagcap = 0;
+
+static void tag_push(const char *name, const u8 peeled[20], int annotated) {
+    for (int i = 0; i < g_ntags; i++) {
+        if (!strcmp(g_tags[i].name, name)) {
+            memcpy(g_tags[i].peeled, peeled, 20);
+            g_tags[i].annotated = (u8)annotated;
+            return;
+        }
+    }
+    if (g_ntags >= g_tagcap) {
+        int nc = g_tagcap ? g_tagcap * 2 : 16;
+        TagRef *nt = (TagRef*)arena_alloc_raw(sizeof(TagRef) * (usize)nc);
+        if (!nt) return;
+        if (g_ntags) memcpy(nt, g_tags, sizeof(TagRef) * (usize)g_ntags);
+        g_tags = nt; g_tagcap = nc;
+    }
+    usize nl = strlen(name);
+    if (nl >= sizeof(g_tags[g_ntags].name)) nl = sizeof(g_tags[g_ntags].name) - 1;
+    memcpy(g_tags[g_ntags].name, name, nl);
+    g_tags[g_ntags].name[nl] = 0;
+    memcpy(g_tags[g_ntags].peeled, peeled, 20);
+    g_tags[g_ntags].annotated = (u8)annotated;
+    g_ntags++;
+}
+
+static int peel_tag_to_commit(const char *sha_hex, u8 out[20]) {
+    const u8 *body; usize blen; u8 *full; usize flen;
+    if (read_obj_header(sha_hex, NULL, &body, &blen, &full, &flen) != 0) return -1;
+    if (flen >= 4 && !memcmp(full, "tag ", 4)) {
+        const char *b = (const char*)body;
+        for (usize i = 0; i + 47 <= blen; i++) {
+            if ((i == 0 || b[i-1] == '\n') && !memcmp(b + i, "object ", 7)) {
+                hex_to_bytes(b + i + 7, out, 20);
+                return 1;
+            }
+        }
+        return -1;
+    }
+    hex_to_bytes(sha_hex, out, 20);
+    return 0;
+}
+
+static void tag_add_name(const char *name, const char *sha_hex, const char *peeled_hex) {
+    u8 peeled[20];
+    int annotated = 0;
+    if (peeled_hex) {
+        hex_to_bytes(peeled_hex, peeled, 20);
+        annotated = 1;
+    } else {
+        int r = peel_tag_to_commit(sha_hex, peeled);
+        if (r < 0) return;
+        annotated = r;
+    }
+    tag_push(name, peeled, annotated);
+}
+
+static void scan_tags_dir(int dirfd, const char *prefix) {
+    char buf[4096];
+    for (;;) {
+        i64 r = sys_getdents64(dirfd, buf, sizeof(buf));
+        if (r <= 0) break;
+        usize pos = 0;
+        while (pos < (usize)r) {
+            struct linux_dirent64 *d = (struct linux_dirent64*)(buf + pos);
+            pos += d->reclen;
+            if (!d->reclen) break;
+            if (!strcmp(d->name, ".") || !strcmp(d->name, "..")) continue;
+            char sub[600]; int sn = 0;
+            if (prefix && *prefix) {
+                for (const char *x = prefix; *x && sn < 560; x++) sub[sn++] = *x;
+                sub[sn++] = '/';
+            }
+            for (const char *x = d->name; *x && sn < 590; x++) sub[sn++] = *x;
+            sub[sn] = 0;
+            if (d->type == 4) {
+                i64 cfd = sys_openat(dirfd, d->name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+                if (cfd >= 0) { scan_tags_dir((int)cfd, sub); sys_close((int)cfd); }
+                continue;
+            }
+            char rel[700]; int rn = 0;
+            const char *rp = "refs/tags/";
+            for (const char *x = rp; *x; x++) rel[rn++] = *x;
+            for (const char *x = sub; *x && rn < 690; x++) rel[rn++] = *x;
+            rel[rn] = 0;
+            char fp[1400];
+            path_join(fp, sizeof(fp), g_git_dir, rel);
+            usize len = 0;
+            char *txt = read_file_cstr(fp, 128, &len);
+            if (txt && len >= 40) {
+                char sh[41]; memcpy(sh, txt, 40); sh[40] = 0;
+                tag_add_name(sub, sh, NULL);
+            }
+        }
+    }
+}
+
+static void git_read_tag(void) {
+    if (cfg_bool("git_commit", "tag_disabled", 1)) return;
+    if (!g_git.commit[0]) return;
+    g_tags = NULL; g_ntags = g_tagcap = 0;
+    char pp[1400]; path_join(pp, sizeof(pp), g_git_dir, "packed-refs");
+    usize len = 0;
+    char *txt = read_file_cstr(pp, 1024 * 1024, &len);
+    if (txt) {
+        const char *line = txt;
+        char last_tag[256] = "";
+        char last_sha[41] = "";
+        while (line && *line) {
+            const char *nl = strchr(line, '\n');
+            usize ll = nl ? (usize)(nl - line) : strlen(line);
+            if (ll >= 48 && line[0] == '^') {
+                if (last_tag[0]) {
+                    char peeled[41]; memcpy(peeled, line + 1, 40); peeled[40] = 0;
+                    tag_add_name(last_tag, last_sha, peeled);
+                    last_tag[0] = 0;
+                }
+            } else if (ll > 51 && line[40] == ' ' && !strncmp(line + 41, "refs/tags/", 10)) {
+                char sh[41]; memcpy(sh, line, 40); sh[40] = 0;
+                usize nlen = ll - 51;
+                if (nlen >= sizeof(last_tag)) nlen = sizeof(last_tag) - 1;
+                memcpy(last_tag, line + 51, nlen); last_tag[nlen] = 0;
+                memcpy(last_sha, sh, 41);
+                tag_add_name(last_tag, sh, NULL);
+            }
+            if (!nl) break;
+            line = nl + 1;
+        }
+    }
+    char tdir[1400]; path_join(tdir, sizeof(tdir), g_git_dir, "refs/tags");
+    i64 fd = sys_openat(AT_FDCWD, tdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd >= 0) { scan_tags_dir((int)fd, ""); sys_close((int)fd); }
+    if (!g_ntags) return;
+    char cur_hex[41];
+    memcpy(cur_hex, g_git.commit, 41);
+    u8 cur[20]; hex_to_bytes(cur_hex, cur, 20);
+    i64 maxcand = cfg_int("git_commit", "tag_max_candidates", 0);
+    for (int step = 0; step < 5000; step++) {
+        int best = -1;
+        for (int i = 0; i < g_ntags; i++) {
+            if (memcmp(g_tags[i].peeled, cur, 20) != 0) continue;
+            if (best < 0 || (g_tags[i].annotated && !g_tags[best].annotated) ||
+                (g_tags[i].annotated == g_tags[best].annotated && strcmp(g_tags[i].name, g_tags[best].name) < 0))
+                best = i;
+        }
+        if (best >= 0) {
+            snprintf_simple(g_git.tag, sizeof(g_git.tag), "%s", g_tags[best].name);
+            return;
+        }
+        if (step == 0 && maxcand <= 0) return;
+        const u8 *body; usize blen;
+        if (read_obj_header(cur_hex, "commit", &body, &blen, NULL, NULL) != 0) return;
+        const char *b = (const char*)body;
+        int found = 0;
+        usize i = 0;
+        while (i < blen) {
+            usize ls = i;
+            while (i < blen && b[i] != '\n') i++;
+            usize le = i;
+            if (i < blen) i++;
+            if (le == ls) break;
+            if (le - ls >= 47 && !memcmp(b + ls, "parent ", 7)) {
+                memcpy(cur_hex, b + ls + 7, 40); cur_hex[40] = 0;
+                hex_to_bytes(cur_hex, cur, 20);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return;
+    }
+}
+
+static void git_count_stash(void) {
+    char p[1400]; path_join(p, sizeof(p), g_git_dir, "logs/refs/stash");
+    usize len = 0;
+    char *txt = read_file_cstr(p, 1024 * 1024, &len);
+    if (!txt) { g_git.stashed = 0; return; }
+    int count = 0;
+    const char *q = txt;
+    while (q && *q) {
+        const char *nl = strchr(q, '\n');
+        usize ll = nl ? (usize)(nl - q) : strlen(q);
+        if (ll > 0) count++;
+        if (!nl) break;
+        q = nl + 1;
+    }
+    g_git.stashed = count;
 }
 
 static void git_ahead_behind(void) {
@@ -1084,13 +1472,15 @@ static void git_ahead_behind(void) {
         } else if (sec) {
             const char *eq = strchr(line, '=');
             if (eq) {
-                usize kl = (usize)(eq - line);
-                while (kl && line[kl-1] == ' ') kl--;
+                const char *ks = line;
+                while (*ks == ' ' || *ks == '\t') ks++;
+                usize kl = (usize)(eq - ks);
+                while (kl && (ks[kl-1] == ' ' || ks[kl-1] == '\t')) kl--;
                 const char *v = eq + 1; while (*v == ' ' || *v == '\t') v++;
                 usize vl = ll - (usize)(v - line);
-                if (kl == 6 && !memcmp(line, "remote", 6) && vl < sizeof(remote)) {
+                if (kl == 6 && !memcmp(ks, "remote", 6) && vl < sizeof(remote)) {
                     memcpy(remote, v, vl); remote[vl] = 0;
-                } else if (kl == 5 && !memcmp(line, "merge", 5) && vl < sizeof(merge)) {
+                } else if (kl == 5 && !memcmp(ks, "merge", 5) && vl < sizeof(merge)) {
                     memcpy(merge, v, vl); merge[vl] = 0;
                 }
             }
@@ -1098,31 +1488,44 @@ static void git_ahead_behind(void) {
         if (!nl) break;
         line = nl + 1;
     }
-    if (!remote[0]) return;
-    /* find remote branch ref */
-    char ref[400]; int rn = 0;
-    const char *rp = "refs/remotes/"; for (const char *p = rp; *p; p++) ref[rn++] = *p;
-    for (const char *p = remote; *p && rn < 300; p++) ref[rn++] = *p;
-    ref[rn++] = '/';
+    if (!remote[0] || !merge[0]) return;
     const char *mn = merge;
     if (cstr_has_prefix(merge, "refs/heads/")) mn = merge + 11;
-    for (const char *p = mn; *p && rn < 390; p++) ref[rn++] = *p;
+    snprintf_simple(g_git.remote_branch, sizeof(g_git.remote_branch), "%s", mn);
+    if (strcmp(remote, ".") != 0)
+        snprintf_simple(g_git.remote_name, sizeof(g_git.remote_name), "%s", remote);
+    /* find upstream ref */
+    char ref[400]; int rn = 0;
+    if (strcmp(remote, ".") == 0) {
+        for (const char *p = merge; *p && rn < 390; p++) ref[rn++] = *p;
+    } else {
+        const char *rp = "refs/remotes/"; for (const char *p = rp; *p; p++) ref[rn++] = *p;
+        for (const char *p = remote; *p && rn < 300; p++) ref[rn++] = *p;
+        ref[rn++] = '/';
+        for (const char *p = mn; *p && rn < 390; p++) ref[rn++] = *p;
+    }
     ref[rn] = 0;
     char rsha[41];
     if (resolve_ref(ref, rsha) != 0) return;
-    /* get remote branch display name */
-    snprintf_simple(g_git.remote_branch, sizeof(g_git.remote_branch), "%s/%s", remote, mn);
     if (g_git.is_detached) return;
     /* rev-list via git */
-    char cmd[1800]; int cn = 0;
-    const char *pre = "git -C '";
-    for (const char *x = pre; *x; x++) cmd[cn++] = *x;
-    for (const char *x = g_git_root; *x && cn < 1500; x++) cmd[cn++] = *x;
-    for (const char *x = "' rev-list --left-right --count HEAD...", *q = x; *q; q++) cmd[cn++] = *q;
-    for (const char *x = rsha; *x; x++) cmd[cn++] = *x;
-    cmd[cn] = 0;
+    char spec[80];
+    int sn = 0;
+    for (const char *p = "HEAD..."; *p; p++) spec[sn++] = *p;
+    for (const char *p = rsha; *p && sn < 70; p++) spec[sn++] = *p;
+    spec[sn] = 0;
+    char *argv[10];
+    int ai = 0;
+    argv[ai++] = "git";
+    argv[ai++] = "-C";
+    argv[ai++] = (char*)g_git_root;
+    argv[ai++] = "rev-list";
+    argv[ai++] = "--left-right";
+    argv[ai++] = "--count";
+    argv[ai++] = spec;
+    argv[ai] = NULL;
     CmdResult res;
-    if (run_command(cmd, NULL, 300, &res, 1) == 0 && res.outlen) {
+    if (run_git_argv(argv, 300, &res) == 0 && res.exit_code == 0 && res.outlen) {
         char *p = res.out;
         i64 a = 0, b = 0;
         while (*p == ' ') p++;
@@ -1134,7 +1537,95 @@ static void git_ahead_behind(void) {
         while (*p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); p++; any = 1; }
         if (any) b = v;
         g_git.ahead = (int)a; g_git.behind = (int)b;
+        g_git.has_upstream = 1;
     }
+}
+
+static int line_hashes(const u8 *data, usize len, u64 *out, int maxlines) {
+    int n = 0;
+    usize i = 0;
+    while (i < len && n < maxlines) {
+        usize s = i;
+        while (i < len && data[i] != '\n') i++;
+        if (i < len) i++;
+        usize ll = i - s;
+        u64 h = 1469598103934665603ULL;
+        for (usize k = 0; k < ll; k++) { h ^= (u64)data[s + k]; h *= 1099511628211ULL; }
+        out[n++] = h;
+    }
+    return n;
+}
+static void sort_u64(u64 *a, int n) {
+    for (int gap = n / 2; gap > 0; gap /= 2) {
+        for (int i = gap; i < n; i++) {
+            u64 t = a[i];
+            int j = i;
+            while (j >= gap && a[j - gap] > t) { a[j] = a[j - gap]; j -= gap; }
+            a[j] = t;
+        }
+    }
+}
+static int blob_similarity(const u8 *sha_a, const u8 *sha_b) {
+    if (!memcmp(sha_a, sha_b, 20)) return 100;
+    char ha[41], hb[41];
+    bytes_to_hex(sha_a, 20, ha);
+    bytes_to_hex(sha_b, 20, hb);
+    const u8 *body; usize blen; u8 *full; usize flen;
+    if (read_obj_header(ha, "blob", &body, &blen, &full, &flen) != 0) return -1;
+    if (blen > 2 * 1024 * 1024) return -1;
+    u8 *oldcopy = (u8*)arena_alloc_raw(blen ? blen : 1);
+    if (!oldcopy) return -1;
+    if (blen) memcpy(oldcopy, body, blen);
+    usize oldlen = blen;
+    if (read_obj_header(hb, "blob", &body, &blen, &full, &flen) != 0) return -1;
+    if (blen > 2 * 1024 * 1024) return -1;
+    const u8 *newp = body; usize newlen = blen;
+    if (oldlen == 0 && newlen == 0) return 100;
+    if (oldlen == 0 || newlen == 0) return 0;
+    static u64 la[4000], lb[4000];
+    int na = line_hashes(oldcopy, oldlen, la, 4000);
+    int nb = line_hashes(newp, newlen, lb, 4000);
+    if (na == 0 || nb == 0) return 0;
+    sort_u64(la, na); sort_u64(lb, nb);
+    int i = 0, j = 0, common = 0;
+    while (i < na && j < nb) {
+        if (la[i] == lb[j]) { common++; i++; j++; }
+        else if (la[i] < lb[j]) i++;
+        else j++;
+    }
+    return (int)((200LL * common) / (na + nb));
+}
+
+static int is_bare_gitdir(const char *dir) {
+    char p[1400];
+    path_join(p, sizeof(p), dir, "HEAD");
+    if (!file_exists(p)) return 0;
+    path_join(p, sizeof(p), dir, "objects");
+    if (!dir_exists(p)) return 0;
+    path_join(p, sizeof(p), dir, "refs");
+    if (!dir_exists(p)) return 0;
+    path_join(p, sizeof(p), dir, "config");
+    usize len = 0;
+    char *txt = read_file_cstr(p, 65536, &len);
+    if (!txt) return 0;
+    const char *q = txt;
+    while (q && *q) {
+        const char *nl = strchr(q, '\n');
+        usize ll = nl ? (usize)(nl - q) : strlen(q);
+        const char *s = q;
+        while (s < q + ll && (*s == ' ' || *s == '\t')) s++;
+        if (q + ll - s >= 4 && !memcmp(s, "bare", 4)) {
+            const char *e = strchr(s, '=');
+            if (e && e < q + ll) {
+                e++;
+                while (e < q + ll && (*e == ' ' || *e == '\t')) e++;
+                if (q + ll - e >= 4 && !memcmp(e, "true", 4)) return 1;
+            }
+        }
+        if (!nl) break;
+        q = nl + 1;
+    }
+    return 0;
 }
 
 GitInfo *git_info(const char *path) {
@@ -1142,7 +1633,7 @@ GitInfo *git_info(const char *path) {
     g_git_valid = 1;
     zero_mem(&g_git, sizeof(g_git));
     g_recs = NULL; g_nrecs = g_reccap = 0; g_ht = NULL; g_htcap = 0;
-    g_tree_fallback = 0; g_ignore = NULL; g_ignore_n = 0;
+    g_tree_fallback = 0; g_rules = NULL; g_nrules = g_rulecap = 0; g_index_mtime_sec = 0;
     /* resolve absolute path */
     char abs[1024];
     if (path && *path && path[0] == '/') {
@@ -1184,6 +1675,11 @@ GitInfo *git_info(const char *path) {
                 }
             }
         }
+        if (is_bare_gitdir(dir)) {
+            snprintf_simple(g_git_dir, sizeof(g_git_dir), "%s", dir);
+            snprintf_simple(g_git_root, sizeof(g_git_root), "%s", dir);
+            found = 2; break;
+        }
         if (strcmp(dir, "/") == 0) break;
         char parent[1024];
         if (path_dirname(dir, parent, sizeof(parent)) != 0) break;
@@ -1192,10 +1688,15 @@ GitInfo *git_info(const char *path) {
     }
     if (!found) { g_git.is_repo = 0; return &g_git; }
     g_git.is_repo = 1;
+    if (found == 2) g_git.is_bare = 1;
     memcpy(g_git.root, g_git_root, strlen(g_git_root) + 1);
     git_read_branch();
     git_read_state();
+    git_count_stash();
     git_ahead_behind();
+    git_read_tag();
+    if (g_git.is_bare) return &g_git;
+    if (cfg_bool("git_status", "use_git_executable", 0)) { git_fallback_status(); return &g_git; }
     int idx_ok = parse_index_file(g_git_dir) == 0;
     if (idx_ok) {
         int head_loaded = 0;
@@ -1221,43 +1722,69 @@ GitInfo *git_info(const char *path) {
             git_fallback_status();
             return &g_git;
         }
-        load_gitignore(g_git_root);
+        {
+            char expath[1400]; int en = 0;
+            for (const char *x = g_git_dir; *x && en < 1200; x++) expath[en++] = *x;
+            const char *suf = "/info/exclude";
+            for (const char *x = suf; *x && en < 1390; x++) expath[en++] = *x;
+            expath[en] = 0;
+            load_ignore_file(expath, "");
+        }
         walk_worktree("", g_git_root);
         for (int i = 0; i < g_nrecs; i++) {
             GitRec *r = &g_recs[i];
             if ((r->flags & RF_HAS_IDX) && !(r->flags & RF_VISITED)) r->flags |= RF_WK_DEL;
         }
-        /* classify index/head diff */
-        int staged_added = 0, staged_mod = 0, staged_del = 0, conflicted = 0;
-        for (int i = 0; i < g_nrecs; i++) {
-            GitRec *r = &g_recs[i];
-            if (r->idx_stage > 0) { conflicted = 1; continue; }
-            if ((r->flags & RF_HAS_IDX) && !(r->flags & RF_HAS_HEAD)) staged_added = 1;
-            else if (!(r->flags & RF_HAS_IDX) && (r->flags & RF_HAS_HEAD)) staged_del = 1;
-            else if (r->flags & RF_STAGED_MOD) staged_mod = 1;
-            if (r->flags & RF_WK_MOD) g_git.modified = 1;
-            if ((r->flags & RF_WK_DEL) && (r->flags & RF_HAS_IDX)) g_git.deleted = 1;
-            if (r->flags & RF_WK_TYPE) g_git.typechanged = 1;
-        }
-        if (conflicted) g_git.conflicted = 1;
-        /* rename pairing: staged added + staged deleted with same sha */
-        int renamed = 0;
-        if (staged_added && staged_del) {
-            for (int i = 0; i < g_nrecs && !renamed; i++) {
+        /* rename pairing: staged added + staged deleted with matching/similar content */
+        int paired = 0;
+        {
+            int n_add = 0, n_del = 0;
+            for (int i = 0; i < g_nrecs; i++) {
+                GitRec *r = &g_recs[i];
+                if (!(r->flags & RF_HAS_IDX) && (r->flags & RF_HAS_HEAD) && !r->idx_stage) n_del++;
+                if ((r->flags & RF_HAS_IDX) && !(r->flags & RF_HAS_HEAD) && !r->idx_stage && !(r->flags & RF_ITA)) n_add++;
+            }
+            int try_sim = (n_add > 0 && n_del > 0 && n_add * n_del <= 400);
+            for (int i = 0; i < g_nrecs; i++) {
                 GitRec *a = &g_recs[i];
-                if (!(a->flags & RF_HAS_IDX) || (a->flags & RF_HAS_HEAD) || a->idx_stage) continue;
+                if (!(a->flags & RF_HAS_IDX) || (a->flags & RF_HAS_HEAD) || a->idx_stage || (a->flags & RF_ITA)) continue;
+                if (a->flags & RF_PAIRED) continue;
+                int best = -1, bestscore = 0;
                 for (int j = 0; j < g_nrecs; j++) {
                     GitRec *b = &g_recs[j];
-                    if ((b->flags & RF_HAS_IDX) || !(b->flags & RF_HAS_HEAD)) continue;
-                    if (!memcmp(a->sha, b->sha, 20)) { renamed = 1; break; }
+                    if ((b->flags & RF_HAS_IDX) || !(b->flags & RF_HAS_HEAD) || (b->flags & RF_PAIRED)) continue;
+                    int score = -1;
+                    if (!memcmp(a->sha, b->sha, 20)) score = 100;
+                    else if (try_sim) score = blob_similarity(b->sha, a->sha);
+                    if (score > bestscore) { bestscore = score; best = j; }
+                }
+                if (best >= 0 && bestscore >= 50) {
+                    a->flags |= RF_PAIRED;
+                    g_recs[best].flags |= RF_PAIRED;
+                    paired++;
                 }
             }
         }
-        if (renamed) { g_git.renamed = 1; }
-        else {
-            if (staged_added || staged_mod) g_git.staged = 1;
-            if (staged_del) g_git.deleted = 1;
+        /* classify index/head diff and worktree diff */
+        for (int i = 0; i < g_nrecs; i++) {
+            GitRec *r = &g_recs[i];
+            if (r->flags & RF_ITA) { g_git.worktree_added++; continue; }
+            if (r->idx_stage > 0) { g_git.conflicted++; continue; }
+            if ((r->flags & RF_HAS_IDX) && !(r->flags & RF_HAS_HEAD)) {
+                if (!(r->flags & RF_PAIRED)) g_git.index_added++;
+            } else if (!(r->flags & RF_HAS_IDX) && (r->flags & RF_HAS_HEAD)) {
+                if (!(r->flags & RF_PAIRED)) g_git.index_deleted++;
+            } else if (r->flags & RF_IDX_TYPE) {
+                g_git.index_typechanged++;
+            } else if (r->flags & RF_STAGED_MOD) {
+                g_git.index_modified++;
+            }
+            if (r->flags & RF_WK_MOD) g_git.worktree_modified++;
+            if ((r->flags & RF_WK_DEL) && (r->flags & RF_HAS_IDX)) g_git.worktree_deleted++;
+            if (r->flags & RF_WK_TYPE) g_git.worktree_typechanged++;
         }
+        g_git.renamed = paired;
+        status_finalize();
     } else {
         git_fallback_status();
     }

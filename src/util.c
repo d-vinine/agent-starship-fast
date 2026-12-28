@@ -325,13 +325,35 @@ int canonicalize_rel(char *out, usize cap, const char *in) {
 /* ---------- numbers ---------- */
 int parse_int(const char *s, i64 *out) {
     if (!s) return 0;
-    while (*s == ' ' || *s == '\t') s++;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
     int neg = 0;
     if (*s == '+' || *s == '-') { neg = (*s == '-'); s++; }
-    if (*s < '0' || *s > '9') return 0;
-    i64 v = 0;
-    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
-    *out = neg ? -v : v;
+    int base = 10;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
+    else if (s[0] == '0' && (s[1] == 'o' || s[1] == 'O')) { base = 8; s += 2; }
+    else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) { base = 2; s += 2; }
+    int any = 0;
+    u64 v = 0;
+    u64 limit = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    while (*s && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r') {
+        char c = *s;
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (base == 16 && c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else if (base == 16 && c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else if (c == '_') { s++; continue; }
+        else return 0;
+        if (d >= base) return 0;
+        if (v > (limit - (u64)d) / (u64)base) return 0;
+        v = v * (u64)base + (u64)d;
+        any = 1;
+        s++;
+    }
+    if (!any) return 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') s++;
+    if (*s) return 0;
+    if (neg) *out = (v == 9223372036854775808ULL) ? (-9223372036854775807LL - 1) : -(i64)v;
+    else *out = (i64)v;
     return 1;
 }
 int parse_bool(const char *s, int *out) {
@@ -367,6 +389,8 @@ int utf8_width(const char *s, usize *bytes) {
     if (cp < 32 || (cp >= 0x7f && cp < 0xa0)) return 0;
     if ((cp >= 0x300 && cp <= 0x36f) || (cp >= 0x1ab0 && cp <= 0x1aff) || (cp >= 0x1dc0 && cp <= 0x1dff) ||
         (cp >= 0x20d0 && cp <= 0x20ff) || (cp >= 0xfe20 && cp <= 0xfe2f)) return 0;
+    if (cp == 0x200d || (cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0x1f3fb && cp <= 0x1f3ff) ||
+        (cp >= 0xe0100 && cp <= 0xe01ef)) return 0;
     if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0x2e80 && cp <= 0xa4cf) || (cp >= 0xac00 && cp <= 0xd7a3) ||
         (cp >= 0xf900 && cp <= 0xfaff) || (cp >= 0xfe10 && cp <= 0xfe19) || (cp >= 0xfe30 && cp <= 0xfe6f) ||
         (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) || (cp >= 0x1f300 && cp <= 0x1faff) ||
@@ -386,8 +410,17 @@ usize visible_width(const char *s) {
         if (s[0] == '\\' && (s[1] == '[' || s[1] == ']')) { s += 2; continue; }
         if (s[0] == '%' && s[1] == '{') { s += 2; while (*s && !(s[0]=='%' && s[1]=='}')) s++; if (*s) s += 2; continue; }
         cw = utf8_width(s, &n);
+        if (cw == 1 && (u8)s[n] == 0xEF && (u8)s[n+1] == 0xB8 && (u8)s[n+2] == 0x8F) cw = 2;
         w += (usize)cw;
         s += n;
+        /* ZWJ emoji sequences render as a single grapheme */
+        while ((u8)s[0] == 0xE2 && (u8)s[1] == 0x80 && (u8)s[2] == 0x8D) {
+            s += 3;
+            if (!*s) break;
+            usize n2;
+            utf8_width(s, &n2);
+            s += n2;
+        }
     }
     return w;
 }

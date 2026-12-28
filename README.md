@@ -1,8 +1,8 @@
 # starship-fast
 
-A from-scratch, freestanding C reimplementation of the Starship prompt (compatible with starship 1.28.0 behavior), optimized for time and memory footprint.
+A from-scratch, freestanding C reimplementation of the Starship prompt (compatible with starship 1.28.1 behavior), optimized for time and memory footprint.
 
-- Static, stripped, no-libc Linux x86-64 executable (~111 KB)
+- Static, stripped, no-libc Linux x86-64 executable (~173 KB)
 - Default prompt parity with `/usr/sbin/starship` across shells, git repos, language projects, configs and CLI commands
 - Measured 10x–35x lower CPU time, 4x–15x lower wall time and ~85x lower peak RSS than starship on the benchmark fixtures
 

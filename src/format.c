@@ -67,8 +67,7 @@ static int parse_color_once(const char *tok, u8 *kind, u32 *val) {
     const char *p = tok; u32 v = 0; int any = 0;
     while (*p >= '0' && *p <= '9') { v = v * 10 + (u32)(*p - '0'); p++; any = 1; }
     if (any && !*p && v <= 255) {
-        if (v < 16) { *kind = 1; *val = v; }
-        else { *kind = 2; *val = v; }
+        *kind = 2; *val = v;
         return 1;
     }
     return 0;
@@ -223,6 +222,7 @@ void frag_append(Frag *f, const Style *st, const char *s, usize n) {
         }
     }
     frag_reserve_runs(f, 1);
+    if (f->nruns >= f->rcap) return;
     Run *r = &f->runs[f->nruns++];
     r->off = off; r->len = n; r->style = *st;
 }
@@ -320,11 +320,22 @@ typedef struct {
 
 static int render_seq(Frag *out, FP *fp, const Style *cur, char term, int *saw_nonempty);
 
+static int style_is_none_local(const Style *s) {
+    return s->attrs == 0 && s->fg_kind == 0 && s->bg_kind == 0;
+}
+
 static void append_var(Frag *out, const Style *cur, FmtEnv *env, const char *name, usize nlen, int *saw) {
     const char *pl; usize pln; const Frag *fr;
     fmt_env_lookup(env, name, nlen, &pl, &pln, &fr);
     if (fr) {
-        if (!frag_empty(fr)) { if (saw) *saw = 1; frag_append_frag(out, fr); }
+        if (!frag_empty(fr)) {
+            if (saw) *saw = 1;
+            for (int i = 0; i < fr->nruns; i++) {
+                const Run *r = &fr->runs[i];
+                if (style_is_none_local(&r->style)) frag_append(out, cur, fr->data + r->off, r->len);
+                else frag_append(out, &r->style, fr->data + r->off, r->len);
+            }
+        }
     } else if (pl && pln) {
         if (saw) *saw = 1;
         frag_append(out, cur, pl, pln);
