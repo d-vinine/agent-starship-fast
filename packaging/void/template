@@ -7,7 +7,7 @@ maintainer="Your Name <you@example.com>"
 license="MIT"
 homepage="https://github.com/d-vinine/agent-starship-fast"
 distfiles="${homepage}/releases/download/v${version}/starship-fast-${version}.tar.gz"
-checksum=""
+checksum=52ddca39995184366e9d98cb17bc6ee256cbb65c73ad6b45449e3023a27add35
 
 do_build() {
 	unset CFLAGS LDFLAGS
