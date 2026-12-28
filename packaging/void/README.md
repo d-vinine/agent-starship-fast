@@ -71,7 +71,7 @@ stage=$(mktemp -d)
 install -Dm755 bin/starship-fast "$stage/usr/bin/starship-fast"
 install -Dm644 data/assets.bin "$stage/usr/share/starship-fast/assets.bin"
 mkdir -p localrepo
-( cd localrepo && xbps-create -A x86_64 -n starship-fast-1.0.0_1 \
+( cd localrepo && xbps-create -A x86_64 -n starship-fast-1.0.1_1 \
     -s "Fast Starship-compatible prompt" -D "Fast Starship-compatible prompt" \
     -H "https://example.com/starship-fast" -m "Your Name <you@example.com>" \
     -l "MIT" "$stage" )
